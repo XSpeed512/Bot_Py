@@ -1,0 +1,1089 @@
+# AUDIT TECNICO — ADAPTIVE TRADING BOT
+
+**Data:** 2 novembre 2026  
+**Versione analizzata:** archivio `final_bot.zip`  
+**Obiettivo:** individuare problemi tecnici, errori logici, criticità di rischio e miglioramenti necessari prima dell'utilizzo con capitale reale.
+
+---
+
+# 1. Executive summary
+
+Il progetto dispone già di una buona suddivisione in moduli:
+
+- Gestione dei dati di mercato.
+- Strategie multiple.
+- Risk management.
+- Esecuzione degli ordini tramite MetaTrader 5.
+- Gestione delle posizioni.
+- Database SQLite.
+- Performance tracking.
+- Auto-adattamento dei parametri.
+- Backtesting storico.
+- Walk-forward e Monte Carlo.
+
+La struttura generale è valida come punto di partenza. Il problema è che alcune componenti non sono ancora coerenti tra loro.
+
+In particolare:
+
+1. Il dimensionamento delle posizioni non rispetta sempre il rischio monetario previsto.
+2. Il trailing stop può smettere di funzionare dopo il break-even.
+3. Il backtesting presenta un errore nella gestione delle candele che raggiungono contemporaneamente SL e TP.
+4. Il backtest non riproduce fedelmente le condizioni di esecuzione live.
+5. I limiti di perdita non sono implementati in modo sufficientemente robusto.
+6. Il calcolo delle statistiche live non considera correttamente tutti i costi e le chiusure parziali.
+7. Il sistema di auto-adattamento contiene un errore che impedisce l'applicazione dei nuovi parametri.
+8. Una delle quattro strategie configurate, Mean Reversion, viene sostanzialmente respinta dal RiskEngine.
+
+**Verdetto: NO-GO per il live.**
+
+La priorità deve essere rendere affidabili rischio, esecuzione, backtesting e misurazione delle performance. Solo successivamente ha senso ottimizzare le strategie.
+
+---
+
+# 2. Problemi critici — priorità P0
+
+Questi interventi devono essere completati prima di qualsiasi operazione con denaro reale.
+
+## P0.1 — Position sizing e rischio monetario
+
+**File:** `risk/risk_engine.py`, `risk/risk_manager.py`
+
+Il RiskEngine calcola il rischio teorico:
+
+```python
+risk_amount = balance * self.max_risk_pct * conf_scale * self.kelly_fraction
+size = risk_amount / sl_distance
+```
+
+Successivamente il RiskManager converte la dimensione in lotti MT5.
+
+Il problema principale si trova nella normalizzazione del volume:
+
+```python
+volume_lots = round(round(volume_lots / step) * step, 8)
+volume_lots = max(sym_info.volume_min, min(sym_info.volume_max, volume_lots))
+```
+
+Sono presenti due problemi:
+
+- Il volume viene arrotondato al valore più vicino, non sempre per difetto.
+- Se il volume teorico è inferiore al minimo del broker, viene comunque forzato al lotto minimo.
+
+Il bot può quindi aprire una posizione con un rischio superiore al budget previsto.
+
+Inoltre, `risk_amount` rimane quello teorico calcolato prima della normalizzazione. Il log può quindi mostrare un rischio che non corrisponde alla perdita effettiva prevista allo stop.
+
+### Modifiche necessarie
+
+1. Utilizzare `mt5.order_calc_profit()` per calcolare il rischio effettivo nella valuta del conto.
+2. Calcolare il volume teorico in funzione della perdita monetaria massima.
+3. Arrotondare sempre il volume verso il basso secondo `volume_step`.
+4. Verificare il rischio del volume normalizzato.
+5. Se il lotto minimo supera il budget, rifiutare il trade.
+6. Non forzare mai `volume_min`.
+7. Verificare nuovamente il rischio dopo aver arrotondato SL e TP.
+8. Registrare sia il rischio teorico sia quello effettivo.
+9. Utilizzare la valuta reale del conto nei log, senza etichettare automaticamente gli importi come USD.
+
+La formula deve essere basata sulla perdita effettiva che MT5 prevede tra ingresso e stop loss, non su una semplice approssimazione universale basata sulla distanza di prezzo.
+
+### Verifica con le specifiche del broker
+
+Con le distanze mediane degli stop registrate nel database e i valori MT5 forniti, il rischio stimato al lotto minimo è:
+
+| Simbolo | Lotto minimo | Perdita stimata |
+|---|---:|---:|
+| EURUSD | 0,01 | 3,46 € |
+| GBPUSD | 0,01 | 5,93 € |
+| XAUUSD | 0,01 | 15,63 € |
+| XUSTEC | 0,10 | 13,47 € |
+| XUS500 | 0,10 | 3,54 € |
+| XUS30 | 0,10 | 23,48 € |
+
+Importi indicativi, senza commissioni aggiuntive, swap e slippage.
+
+**Conclusione:** con 100 € il lotto minimo non è compatibile con il rischio configurato per nessuno dei sei strumenti.
+
+Una rettifica importante rispetto a una precedente stima: il rischio minimo corretto per EURUSD è circa 3,46 €, non 0,35 €; per GBPUSD è circa 5,93 €, non 0,59 €.
+
+---
+
+## P0.2 — Errore nella gestione del trailing stop
+
+**File:** `risk/position_manager.py`
+
+Il problema si trova nel calcolo:
+
+```python
+initial_risk = abs(pos.price_open - pos.sl)
+```
+
+Il codice utilizza lo stop loss attualmente presente sulla posizione per ricavare il rischio iniziale.
+
+Questo è sbagliato perché lo stop può essere già stato spostato.
+
+La conseguenza più grave si verifica dopo il break-even:
+
+- Il trade raggiunge 1R.
+- Il bot sposta lo SL al prezzo di ingresso.
+- Al ciclo successivo `pos.sl == pos.price_open`.
+- `initial_risk` diventa zero.
+- La funzione termina senza gestire ulteriormente la posizione.
+
+Di conseguenza, con la configurazione attuale, il trailing stop può non attivarsi mai dopo il break-even.
+
+### Modifiche necessarie
+
+- Conservare il rischio iniziale della posizione.
+- Conservare il prezzo dello SL originale.
+- Utilizzare sempre quel valore per calcolare il rapporto R.
+- Recuperare il rischio iniziale anche dopo un riavvio.
+- Separare la gestione break-even dalla gestione trailing.
+- Verificare che il nuovo SL rispetti `trade_stops_level` e `trade_freeze_level`.
+- Evitare richieste di modifica dello SL quando il cambiamento è inferiore a un tick significativo.
+- Registrare se la modifica dello SL è stata realmente accettata dal broker.
+
+Il rischio iniziale deve rimanere immutabile per tutta la durata del trade.
+
+---
+
+## P0.3 — Errore nella chiusura dei trade del backtest
+
+**File:** `backtest/historical_runner.py`
+
+Nella funzione `_try_close_trade()` è presente un errore nella gestione del caso in cui una candela raggiunga contemporaneamente SL e TP.
+
+Quando entrambi vengono raggiunti, il codice determina quale livello sia stato toccato per primo.
+
+Tuttavia, nei casi in cui:
+
+- Il risultato sia `None`.
+- Il risultato sia `tp`.
+
+non viene impostato:
+
+```python
+trade.closed = True
+```
+
+Questo significa che il trade può rimanere aperto anche dopo aver raggiunto un livello di uscita.
+
+Il prezzo di uscita può essere successivamente sovrascritto da altre candele.
+
+### Modifiche necessarie
+
+- Correggere la gestione dello stato `closed`.
+- Garantire che ogni trade venga chiuso una sola volta.
+- Impedire la modifica di un trade già chiuso.
+- Aggiungere test specifici per SL, TP, entrambi raggiunti e dati M1 mancanti.
+- Gestire correttamente i gap oltre SL e TP.
+
+### Ulteriore problema: risoluzione M1
+
+La funzione `_resolve_sl_tp_conflict()` utilizza `copy_rates_from()` per recuperare 60 candele M1 a partire dal timestamp della candela H1.
+
+Questa chiamata non garantisce il recupero delle 60 candele successive all'apertura della H1.
+
+La richiesta deve essere sostituita con un recupero dell'intervallo temporale corretto, ad esempio tramite `copy_rates_range()`.
+
+Inoltre, se anche una candela M1 raggiunge entrambi i livelli, il confronto della distanza dall'open non permette di conoscere con certezza quale livello sia stato raggiunto per primo.
+
+In assenza di dati tick, è preferibile adottare una regola conservativa e documentata.
+
+---
+
+## P0.4 — Backtesting non sufficientemente realistico
+
+**File:** `backtest/historical_runner.py`
+
+Il motore storico non riproduce fedelmente le condizioni operative del bot.
+
+Le principali differenze sono:
+
+| Aspetto | Backtest | Live |
+|---|---|---|
+| Ingresso | Close candela | Ask/Bid corrente |
+| Spread | Filtro statico | Spread effettivo |
+| Slippage | Non simulato correttamente | Deviation MT5 |
+| Commissioni | Modello sintetico | Costi del broker |
+| Swap | Non simulato | Possibile |
+| Capitale | Balance iniziale | Balance aggiornato |
+| Posizioni simultanee | Simulazione per simbolo | Portafoglio globale |
+| Gestione SL | Simulazione H1 | Gestione live e broker |
+
+Il codice della HistoricalRunner applica una commissione sintetica predefinita dello 0,02% per lato, ma non applica spread e slippage reali al prezzo di esecuzione del PnL.
+
+Non è quindi corretto considerare i risultati come una simulazione completa dei costi del broker.
+
+### Problemi aggiuntivi
+
+**Ingresso al close della candela**
+
+Il backtest genera il segnale sul close della candela e apre la posizione allo stesso prezzo.
+
+Il live, invece, può entrare al primo prezzo disponibile dopo la chiusura.
+
+La simulazione deve utilizzare un prezzo eseguibile successivo al segnale, ad esempio il primo tick disponibile o un modello prudente basato sull'open della candela successiva.
+
+**Capitale statico**
+
+Il RiskManager viene inizializzato con il balance iniziale.
+
+Durante il replay non viene aggiornato dopo ogni trade.
+
+Di conseguenza:
+
+- Il position sizing non segue l'evoluzione del capitale.
+- I limiti giornalieri non vengono simulati correttamente.
+- Le perdite consecutive non vengono aggiornate.
+- Il drawdown non influenza il dimensionamento successivo.
+
+**Simulazione dei simboli separati**
+
+Ogni simbolo viene simulato separatamente.
+
+Il parametro `max_simultaneous_trades` limita le posizioni all'interno del singolo simbolo, ma non esiste una vera simulazione simultanea del portafoglio.
+
+Non vengono quindi riprodotti correttamente:
+
+- Esposizione complessiva.
+- Correlazione tra strumenti.
+- Limite globale di quattro posizioni.
+- Capitale impegnato.
+- Margine disponibile.
+- Rischio aggregato.
+
+### Modifiche necessarie
+
+Realizzare un backtest portfolio-level che riproduca lo stesso flusso logico del live:
+
+1. Segnale.
+2. Verifica rischio.
+3. Calcolo volume.
+4. Apertura.
+5. Gestione posizione.
+6. Chiusura.
+7. Aggiornamento balance ed equity.
+8. Aggiornamento contatori di rischio.
+9. Registrazione dei risultati.
+
+---
+
+## P0.5 — Limiti di perdita non sufficientemente affidabili
+
+**File:** `main.py`, `risk/risk_manager.py`, `risk/risk_engine.py`
+
+Sono presenti diverse criticità.
+
+### Limite settimanale
+
+`is_weekly_limit_reached()` calcola la perdita rispetto al massimo balance storico.
+
+Non utilizza il balance di inizio settimana.
+
+Il parametro chiamato limite settimanale rappresenta quindi, di fatto, un drawdown rispetto al massimo storico osservato dal processo.
+
+### Controllo nel main loop
+
+Il controllo dei limiti viene eseguito ogni 60 iterazioni.
+
+Quando viene raggiunto il limite, il codice esegue `continue`, ma solo per quella singola iterazione.
+
+Nelle iterazioni successive il controllo settimanale non viene ripetuto.
+
+Il limite settimanale non è quindi un blocco permanente affidabile.
+
+Il controllo giornaliero è presente anche nel RiskEngine, ma continua a utilizzare il balance e non l'equity.
+
+### Balance invece di equity
+
+Il codice utilizza principalmente:
+
+```python
+account.balance
+```
+
+Non considera adeguatamente le perdite flottanti delle posizioni aperte.
+
+Il bot potrebbe quindi superare il drawdown desiderato senza aver ancora chiuso le posizioni.
+
+### Stato perso al riavvio
+
+`AccountState` non viene persistito in modo completo.
+
+Al riavvio possono essere persi:
+
+- Peak balance.
+- Balance iniziale giornaliero.
+- Perdite consecutive.
+- Stato di pausa.
+- Tempo residuo di pausa.
+
+Inoltre, il riferimento giornaliero viene inizializzato nuovamente se il bot parte a giornata già iniziata.
+
+### Modifiche necessarie
+
+- Implementare un riferimento giornaliero persistente.
+- Implementare un riferimento settimanale reale.
+- Utilizzare equity per il controllo delle perdite flottanti.
+- Conservare il peak equity.
+- Persistire i contatori di perdita consecutiva.
+- Persistire le pause.
+- Bloccare permanentemente nuove aperture finché il limite non viene resettato secondo una regola esplicita.
+- Continuare sempre a gestire le posizioni già aperte anche quando il bot è in modalità di blocco nuove entrate.
+
+---
+
+## P0.6 — Rilevamento delle chiusure MT5 e calcolo del PnL
+
+**File:** `execution/broker_connector.py`, `main.py`, `execution/reconciliation.py`
+
+La funzione `get_closed_deal_by_ticket()` restituisce il primo deal di uscita trovato per una posizione.
+
+Questo non è sufficiente quando una posizione viene chiusa parzialmente o attraverso più deal.
+
+Inoltre, il codice utilizza:
+
+```python
+deal.profit
+```
+
+senza aggregare esplicitamente:
+
+- Commission.
+- Swap.
+- Fee.
+- Altri deal di chiusura collegati alla posizione.
+
+Il risultato registrato può quindi essere diverso dal PnL netto effettivo.
+
+### Altri problemi
+
+- L'ordine viene identificato tramite `result.order`, ma il codice dovrebbe verificare il vero identificativo della posizione e il relativo `position_id`.
+- Il prezzo di ingresso salvato nel database è quello del segnale, non necessariamente il prezzo effettivo di esecuzione.
+- Non vengono gestite adeguatamente le chiusure parziali.
+- Se un deal non viene trovato, `_record_closed_trades()` rimuove il segnale attivo e smette di riprovare fino a una successiva riconciliazione.
+- `get_closed_deal_by_ticket()` scansiona fino a 400 giorni di history ogni volta, anche quando serve un singolo ticket.
+
+### Modifiche necessarie
+
+- Recuperare tutti i deal associati al `position_id`.
+- Aggregare profitto, commissioni, swap e fee.
+- Calcolare il volume totale chiuso.
+- Gestire le chiusure parziali.
+- Registrare il prezzo medio effettivo di ingresso e uscita.
+- Implementare una riconciliazione persistente e ripetibile.
+- Uniformare la gestione dei timestamp in UTC.
+- Utilizzare gli identificativi di posizione corretti.
+
+---
+
+# 3. Problemi importanti — priorità P1
+
+## P1.1 — Mean Reversion non operativa con la configurazione attuale
+
+**File:** `config.py`, `risk/risk_engine.py`, `strategy/mean_reversion.py`
+
+La strategia Mean Reversion utilizza:
+
+```python
+"sl_atr_multiplier": 1.8,
+"tp_atr_multiplier": 1.5,
+```
+
+Il RiskEngine rifiuta ogni operazione con R/R inferiore a 1.5.
+
+Con questi parametri, il rapporto teorico è:
+
+\[
+R/R = \frac{1.5}{1.8} \approx 0.83
+\]
+
+La strategia viene quindi respinta dal RiskEngine.
+
+Il problema è ulteriormente aggravato dal fatto che il commento della strategia indica un TP orientato alla EMA centrale, ma il codice non applica realmente questo target.
+
+### Modifiche necessarie
+
+- Implementare il TP specifico basato sulla EMA centrale.
+- Calcolare il rapporto rischio/rendimento sul target effettivo.
+- Verificare la compatibilità con il RiskEngine.
+- Aggiungere test che dimostrino che la strategia può effettivamente generare un trade approvato.
+
+Non bisogna semplicemente abbassare il requisito R/R per farla funzionare.
+
+---
+
+## P1.2 — Auto-adattamento non funzionante
+
+**File:** `self_improve/tracker.py`, `main.py`
+
+In `adapt_parameters()` viene utilizzato:
+
+```python
+updated = current_cfg.copy()
+```
+
+Questa è una copia superficiale.
+
+Le modifiche ai dizionari interni modificano anche `current_cfg`.
+
+Successivamente `_run_adaptation()` esegue:
+
+```python
+if updated_cfg == adv_cfg:
+    return
+```
+
+Poiché il dizionario originale è stato modificato attraverso i riferimenti condivisi, il confronto può risultare sempre vero.
+
+Il risultato è che l'adattamento non viene applicato.
+
+Inoltre, il timestamp dell'adattamento viene aggiornato prima del confronto, quindi il sistema può considerare completato un ciclo che non ha prodotto alcuna modifica.
+
+### Modifiche necessarie
+
+- Utilizzare `copy.deepcopy()`.
+- Separare la generazione dei nuovi parametri dalla loro applicazione.
+- Verificare esplicitamente quali parametri sono cambiati.
+- Salvare le modifiche in modo persistente.
+- Registrare ogni adattamento.
+- Aggiungere una modalità shadow per valutare i nuovi parametri prima di renderli attivi.
+
+### Ulteriore problema: dati storici e demo mescolati
+
+Il PerformanceTracker carica i 263 trade storici da `performance.json`.
+
+Questi dati vengono utilizzati anche per le statistiche che influenzano la confidence delle strategie live.
+
+Il sistema non distingue chiaramente i risultati storici simulati da quelli raccolti in demo.
+
+Prima di rendere operativo l'auto-adattamento, bisogna separare:
+
+- Backtest.
+- Out-of-sample.
+- Demo.
+- Live.
+
+I dati storici non devono essere considerati equivalenti ai risultati demo.
+
+---
+
+## P1.3 — Incoerenza nei nomi delle strategie
+
+**File:** `ai/trades.db`, `self_improve/tracker.py`
+
+Nel database sono presenti:
+
+- `trend_following`
+- `tred_following`
+- `pullback_trend`
+
+La dicitura `tred_following` è un errore di denominazione.
+
+Il tracker non normalizza automaticamente questa variante.
+
+Le statistiche vengono quindi divise tra due identificativi che dovrebbero rappresentare la stessa strategia.
+
+### Modifiche necessarie
+
+- Definire nomi canonici.
+- Migrare i record errati.
+- Implementare una funzione di normalizzazione.
+- Evitare che nuovi record possano utilizzare identificativi non registrati.
+
+---
+
+## P1.4 — Prezzo di ingresso teorico diverso dal prezzo effettivo
+
+**File:** `risk/risk_engine.py`, `execution/broker_connector.py`, `main.py`
+
+Il RiskEngine utilizza il close dell'ultima candela chiusa.
+
+Il broker esegue invece l'ordine al prezzo Ask o Bid corrente.
+
+Il volume viene quindi calcolato sulla base di un prezzo teorico che potrebbe essere diverso da quello di esecuzione.
+
+### Modifiche necessarie
+
+- Recuperare il prezzo eseguibile prima dell'apertura.
+- Calcolare il rischio rispetto al prezzo effettivo.
+- Verificare il volume prima dell'invio.
+- Dopo l'esecuzione, recuperare il prezzo medio effettivo.
+- Verificare che SL e TP siano ancora coerenti con il rischio autorizzato.
+- Se il rischio effettivo supera la soglia consentita, applicare una regola di sicurezza esplicita.
+
+---
+
+## P1.5 — Validazione ordini MT5 insufficiente
+
+**File:** `execution/broker_connector.py`
+
+Attualmente il codice:
+
+- Utilizza sempre `ORDER_FILLING_IOC`.
+- Arrotonda i volumi a due decimali.
+- Non verifica sistematicamente il volume rispetto a `volume_step`.
+- Non verifica in anticipo tutti i vincoli dello strumento.
+- Non utilizza un controllo preventivo completo dell'ordine.
+- Considera riuscito soltanto `TRADE_RETCODE_DONE`.
+- Non gestisce in modo completo eventuali esecuzioni parziali.
+
+### Modifiche necessarie
+
+- Utilizzare le modalità di esecuzione supportate dal simbolo.
+- Normalizzare i prezzi secondo `trade_tick_size`.
+- Normalizzare i volumi secondo `volume_step`.
+- Verificare `trade_stops_level` e `trade_freeze_level`.
+- Integrare `mt5.order_check()`.
+- Gestire i diversi retcode.
+- Verificare sempre l'effettiva presenza della posizione e degli SL/TP dopo l'esecuzione.
+- Prevedere una procedura di emergenza se una posizione viene aperta senza protezioni valide.
+
+---
+
+## P1.6 — Resampling H4 non coerente con il live
+
+**File:** `backtest/historical_runner.py`
+
+Durante il backtest viene utilizzato:
+
+```python
+df_htf = self._resample_h4(df_ltf)
+```
+
+Il resampling viene effettuato anche durante la formazione di una candela H4.
+
+Nel live, invece, il bot esclude la candela HTF ancora aperta.
+
+Il risultato è che il backtest può utilizzare un H4 parziale mentre il live utilizza soltanto H4 chiusi.
+
+### Modifiche necessarie
+
+- Allineare le candele H4 alle effettive finestre del broker.
+- Utilizzare soltanto candele HTF chiuse.
+- Non utilizzare dati futuri.
+- Confrontare i dati H4 ricostruiti con quelli forniti direttamente da MT5.
+- Utilizzare lo stesso criterio nel backtest e nel live.
+
+---
+
+## P1.7 — News filter incompleto
+
+**File:** `news/news_filter.py`
+
+Il filtro news è disabilitato:
+
+```python
+NEWS_FILTER_ENABLED = False
+```
+
+Inoltre, anche se abilitato, il modulo attuale è un placeholder e restituisce sempre il permesso di operare.
+
+### Modifiche necessarie
+
+- Integrare un calendario economico reale.
+- Filtrare eventi per valuta e strumento.
+- Considerare l'importanza dell'evento.
+- Applicare le finestre temporali configurate.
+- Gestire indisponibilità del servizio.
+- Prevedere una modalità fail-safe.
+
+---
+
+## P1.8 — Dati di mercato e spread
+
+**File:** `data/market_data.py`
+
+`get_spread_pct()` restituisce 0.0 se non riesce a recuperare il tick.
+
+Questo significa che un dato mancante può essere interpretato come spread nullo.
+
+### Modifiche necessarie
+
+- Distinguere spread pari a zero da dato non disponibile.
+- Bloccare nuove entrate se il tick non è valido.
+- Verificare bid e ask.
+- Controllare la freschezza del dato.
+- Registrare spread effettivo al momento dell'ordine.
+
+---
+
+## P1.9 — Gestione ATR e posizione
+
+**File:** `main.py`, `data/market_data.py`, `risk/position_manager.py`
+
+Il calcolo dell'ATR utilizzato dal position manager include anche la candela attualmente in formazione.
+
+Le strategie di ingresso, invece, utilizzano soltanto candele chiuse.
+
+### Modifiche necessarie
+
+- Uniformare la gestione delle candele.
+- Utilizzare ATR basato su dati chiusi.
+- Conservare il periodo ATR coerente con la strategia.
+- Verificare la validità del dato prima di modificare SL.
+
+---
+
+## P1.10 — Sessioni di mercato e fuso orario
+
+**File:** `strategy/base_strategy.py`
+
+Le sessioni sono gestite tramite finestre orarie UTC fisse.
+
+Gli orari di Londra e New York cambiano in relazione all'ora legale.
+
+### Modifiche necessarie
+
+- Gestire le sessioni tramite timezone IANA.
+- Considerare automaticamente ora legale e ora solare.
+- Verificare gli orari effettivi del broker.
+
+---
+
+# 4. Problemi nel framework BacktestEngine
+
+**File:** `backtest/engine.py`
+
+È presente un secondo motore di backtesting, separato dalla HistoricalRunner.
+
+La sua esistenza non significa che il progetto stia già eseguendo walk-forward e Monte Carlo sui risultati utilizzati dal bot.
+
+Non risultano collegamenti operativi tra questo framework e il flusso principale.
+
+Sono presenti inoltre alcune criticità.
+
+### 4.1 Walk-forward
+
+- Non esegue realmente un processo di ottimizzazione dei parametri.
+- I segmenti vengono elaborati senza un adeguato warm-up precedente.
+- Gli indicatori possono essere inizializzati su dati insufficienti.
+- L'allineamento H1/H4 è approssimativo.
+- Le finestre OOS non riproducono un vero portafoglio continuo.
+
+### 4.2 Monte Carlo
+
+Il rischio per trade viene mantenuto fisso all'1% del capitale iniziale.
+
+Non viene simulato un dimensionamento dinamico con capitale aggiornato.
+
+Inoltre, la probabilità di rovina viene definita come probabilità di superare un drawdown del 20%, non come probabilità effettiva di azzeramento del capitale.
+
+### 4.3 Drawdown
+
+Il calcolo del drawdown parte da una curva di PnL cumulativo con peak iniziale pari a zero.
+
+Le perdite iniziali possono non essere conteggiate correttamente.
+
+### 4.4 Return
+
+Il rendimento percentuale viene calcolato utilizzando un capitale iniziale fisso di 5.000.
+
+Non viene utilizzato un capitale iniziale parametrico coerente con il test.
+
+### Modifiche necessarie
+
+- Integrare correttamente il motore nel flusso di validazione.
+- Correggere il calcolo del drawdown.
+- Parametrizzare il capitale iniziale.
+- Utilizzare warm-up adeguato per ogni finestra.
+- Implementare un vero walk-forward.
+- Separare completamente i dati OOS.
+- Correggere la simulazione Monte Carlo.
+- Utilizzare la stessa logica di rischio del motore operativo.
+
+---
+
+# 5. Database e PerformanceTracker
+
+## 5.1 Incoerenza nella metrica R
+
+Il backtest registra un R-multiple calcolato attraverso `mt5.order_calc_profit()`.
+
+Il live calcola invece:
+
+```python
+r_mult = profit_mt5 / (sl_dist * signal.volume * contract_size)
+```
+
+Questo non è un calcolo monetario universale valido per tutti gli strumenti.
+
+Non considera correttamente:
+
+- Valuta di profitto.
+- Conversione nella valuta del conto.
+- Tick value.
+- Chiusure parziali.
+- Costi aggiuntivi.
+
+La stessa colonna del database può quindi rappresentare metriche differenti a seconda della provenienza del trade.
+
+**Modifica:** utilizzare un unico metodo per il calcolo dell'R-multiple, basato sul rischio monetario effettivo iniziale.
+
+## 5.2 PnL percentuale
+
+Il codice utilizza:
+
+```python
+profit_mt5 / (signal.entry_price * signal.volume)
+```
+
+Questo non rappresenta correttamente il rendimento percentuale sul capitale né il rendimento percentuale sul rischio.
+
+**Modifica:** distinguere almeno:
+
+- PnL monetario netto.
+- PnL percentuale sul capitale.
+- R-multiple netto.
+- R-multiple lordo.
+
+## 5.3 Performance state
+
+Il file `state/performance.json` contiene 263 trade storici.
+
+Il capitale registrato nel tracker è quello simulato dal backtest, non quello attuale del conto demo.
+
+Il tracker può quindi mescolare una curva di capitale simulata con i risultati demo successivi.
+
+**Modifica:** separare i contesti di performance e sincronizzare il tracker demo con il conto effettivo.
+
+## 5.4 Database duplicato
+
+Nello ZIP sono presenti:
+
+- `ai/trades.db`
+- `ai/trades - Copia.db`
+
+Il secondo database contiene 77 record di trading e rappresenta una copia precedente.
+
+Non deve essere unito automaticamente al database attivo.
+
+Occorre definire una procedura di backup e migrazione con identificativi univoci.
+
+---
+
+# 6. Analisi dei risultati attualmente disponibili
+
+Il database attivo contiene 298 operazioni.
+
+| Categoria | Trade | Win | Loss | BE | PnL |
+|---|---:|---:|---:|---:|---:|
+| Backtest | 263 | 126 | 137 | 0 | -310,66 |
+| Demo | 35 | 11 | 20 | 4 | +96,72 |
+
+### Backtest
+
+- Win rate: 47,91%.
+- Profit factor: 0,886.
+- Expectancy monetaria: circa -1,18 per trade.
+
+Per strategia:
+
+| Strategia | Trade | Win rate | PnL | PF |
+|---|---:|---:|---:|---:|
+| Trend Following | 197 | 49,2% | -107,60 | 0,95 |
+| Breakout | 66 | 43,9% | -203,06 | 0,65 |
+
+I dati non mostrano ancora una strategia storicamente profittevole.
+
+### Demo
+
+- Win rate: 31,43%.
+- Profit factor: 1,253.
+- PnL: +96,72.
+
+La maggior parte del risultato positivo proviene da XAUUSD:
+
+| Simbolo | Trade | PnL |
+|---|---:|---:|
+| XAUUSD | 21 | +166,84 |
+| XUSTEC | 12 | -44,81 |
+| XUS30 | 2 | -25,31 |
+
+Il risultato demo è positivo, ma il campione è ancora troppo piccolo per dimostrare una reale robustezza.
+
+Inoltre, il database contiene due nomi distinti per Trend Following a causa dell'errore `tred_following`.
+
+### Osservazione sulle strategie
+
+I 263 trade storici non sono etichettati come appartenenti a un'unica strategia:
+
+- 197 Trend Following.
+- 66 Breakout.
+
+È possibile che i parametri di una strategia siano rimasti invariati durante la sua simulazione, ma il database non descrive un unico insieme omogeneo di trade.
+
+---
+
+# 7. Miglioramenti architetturali
+
+Oltre alla correzione degli errori, consiglio di introdurre alcune funzionalità.
+
+## 7.1 Portfolio Risk Manager
+
+Un modulo dedicato alla gestione del rischio complessivo.
+
+Responsabilità:
+
+- Rischio totale delle posizioni aperte.
+- Rischio per simbolo.
+- Rischio per strategia.
+- Correlazione tra strumenti.
+- Esposizione aggregata.
+- Margine utilizzato.
+- Limiti per gruppi di strumenti correlati.
+
+Esempio: XUSTEC, XUS30 e XUS500 non dovrebbero essere trattati come tre esposizioni completamente indipendenti.
+
+## 7.2 Trade Execution Manager
+
+Separare il calcolo del segnale dall'esecuzione dell'ordine.
+
+Il modulo dovrebbe gestire:
+
+- Validazione pre-ordine.
+- Calcolo volume.
+- Controllo spread.
+- Controllo slippage.
+- Invio ordine.
+- Verifica esecuzione.
+- Recupero prezzo effettivo.
+- Verifica SL/TP.
+- Riconciliazione.
+
+## 7.3 Trade Lifecycle Manager
+
+Ogni posizione deve avere uno stato ben definito:
+
+- Signal generated.
+- Risk approved.
+- Order submitted.
+- Order filled.
+- Position open.
+- Break-even.
+- Trailing.
+- Partially closed.
+- Closed.
+- Reconciled.
+
+Questo riduce gli errori tra database, MT5 e memoria del bot.
+
+## 7.4 Logging e diagnostica
+
+Aggiungere log strutturati per:
+
+- Motivo di approvazione o rifiuto.
+- Rischio teorico.
+- Rischio effettivo.
+- Volume richiesto.
+- Volume eseguito.
+- Prezzo richiesto.
+- Prezzo effettivo.
+- Spread.
+- Slippage.
+- Commissioni.
+- Swap.
+- Motivo di chiusura.
+
+## 7.5 Test automatici
+
+Attualmente non è presente una suite di test dedicata.
+
+Aggiungere test per:
+
+- Position sizing.
+- Lotto minimo.
+- Volume step.
+- SL/TP.
+- Break-even.
+- Trailing.
+- Limiti giornalieri e settimanali.
+- Chiusure parziali.
+- Riconciliazione MT5.
+- Backtest con SL e TP sulla stessa candela.
+- Ripristino dello stato dopo riavvio.
+- Strategie con R/R non valido.
+
+---
+
+# 8. Piano di intervento ordinato
+
+Non consiglio di modificare tutti i moduli contemporaneamente.
+
+La sequenza corretta è la seguente.
+
+## Fase 1 — Sicurezza e Risk Management
+
+File principali:
+
+- `risk/risk_engine.py`
+- `risk/risk_manager.py`
+- `risk/position_manager.py`
+- `main.py`
+
+Interventi:
+
+1. Position sizing monetario reale.
+2. Rifiuto dei trade sotto il lotto minimo compatibile.
+3. Arrotondamento volume verso il basso.
+4. Rischio effettivo registrato.
+5. Correzione break-even e trailing.
+6. Limiti giornalieri e settimanali.
+7. Protezione basata su equity.
+8. Persistenza dello stato di rischio.
+
+**Criterio di completamento:** nessun ordine può essere aperto se supera il rischio massimo autorizzato.
+
+## Fase 2 — Esecuzione MT5
+
+File principali:
+
+- `execution/broker_connector.py`
+- `execution/reconciliation.py`
+- `main.py`
+
+Interventi:
+
+1. Validazione ordini.
+2. Normalizzazione prezzi e volumi.
+3. Gestione filling mode.
+4. Recupero prezzo effettivo.
+5. Verifica SL/TP dopo l'esecuzione.
+6. Gestione chiusure parziali.
+7. PnL netto.
+8. Riconciliazione affidabile.
+
+**Criterio di completamento:** ogni posizione deve essere tracciata correttamente dal momento dell'apertura alla chiusura.
+
+## Fase 3 — Backtesting
+
+File principali:
+
+- `backtest/historical_runner.py`
+- `backtest/engine.py`
+
+Interventi:
+
+1. Correzione bug SL/TP.
+2. Correzione recupero M1.
+3. Ingresso su prezzi realistici.
+4. Spread e slippage.
+5. Commissioni e swap.
+6. Balance ed equity dinamici.
+7. Limiti di rischio coerenti.
+8. Simulazione simultanea dei sei strumenti.
+9. Walk-forward reale.
+10. Monte Carlo corretto.
+
+**Criterio di completamento:** backtest e live devono condividere la stessa logica di rischio e gestione delle posizioni.
+
+## Fase 4 — Strategie
+
+File principali:
+
+- `strategy/`
+- `config.py`
+
+Interventi:
+
+1. Correzione Mean Reversion.
+2. Verifica dei parametri R/R.
+3. Verifica segnali Trend Following.
+4. Verifica Pullback Trend.
+5. Verifica Breakout.
+6. Test per singolo strumento.
+7. Test per regime.
+8. Analisi dei costi per strategia.
+
+**Criterio di completamento:** ogni strategia deve dimostrare di poter generare segnali validi e avere risultati verificabili.
+
+## Fase 5 — Auto-adattamento
+
+File principali:
+
+- `self_improve/tracker.py`
+- `main.py`
+- `strategy/strategy_manager.py`
+
+Interventi:
+
+1. Correzione copia superficiale.
+2. Separazione dei dataset.
+3. Adattamento in modalità shadow.
+4. Persistenza dei parametri.
+5. Tracciamento delle modifiche.
+6. Confronto tra parametri originali e adattati.
+7. Rollback automatico in caso di peggioramento.
+
+**Criterio di completamento:** nessuna modifica automatica della strategia deve avvenire senza essere registrata e verificata.
+
+## Fase 6 — Validazione demo
+
+Dopo le correzioni:
+
+1. Eseguire nuovamente il backtest.
+2. Eseguire walk-forward.
+3. Eseguire Monte Carlo.
+4. Congelare la configurazione.
+5. Avviare una nuova fase demo.
+6. Raccogliere almeno 100 trade, preferibilmente di più.
+7. Verificare i risultati per strategia e simbolo.
+8. Confrontare PnL netto, expectancy, profit factor e drawdown.
+
+Il numero di trade non è una garanzia statistica: è un minimo operativo per iniziare a valutare il comportamento del sistema.
+
+---
+
+# 9. Criteri per autorizzare il live
+
+Non utilizzare una data di calendario come criterio di ingresso.
+
+Il bot dovrà superare tutti questi controlli:
+
+- [ ] Position sizing verificato con `order_calc_profit`.
+- [ ] Lotto minimo compatibile con il capitale.
+- [ ] Nessun superamento del rischio massimo.
+- [ ] Break-even e trailing verificati.
+- [ ] Limiti giornalieri e settimanali funzionanti.
+- [ ] Ripristino corretto dopo riavvio.
+- [ ] Ordini MT5 verificati.
+- [ ] PnL netto corretto.
+- [ ] Chiusure parziali gestite.
+- [ ] Backtest senza bug noti.
+- [ ] Costi realistici.
+- [ ] Walk-forward positivo.
+- [ ] Out-of-sample positivo.
+- [ ] Demo con expectancy positiva.
+- [ ] Profit factor superiore a 1 dopo i costi.
+- [ ] Drawdown compatibile con il capitale disponibile.
+- [ ] Configurazione congelata e verificata.
+
+Questi sono criteri di controllo, non garanzie di rendimento futuro.
+
+---
+
+# 10. Conclusione
+
+Il progetto non deve essere riscritto da zero.
+
+La struttura esistente può essere mantenuta, ma alcuni moduli devono essere corretti in profondità.
+
+La priorità assoluta non è aumentare il numero di strategie, migliorare l'intelligenza artificiale o aggiungere nuove funzionalità.
+
+È necessario ottenere un sistema nel quale:
+
+1. Il rischio calcolato sia quello realmente sostenuto.
+2. Gli ordini siano eseguiti e registrati correttamente.
+3. Le posizioni siano gestite senza errori.
+4. Il backtest rappresenti realisticamente il live.
+5. Le statistiche siano affidabili.
+6. L'auto-adattamento non modifichi il sistema senza controllo.
+
+**Decisione finale: il bot rimane in demo fino al completamento delle prime tre fasi e alla successiva validazione.**
+
+Il capitale di 100 € non è attualmente compatibile con i lotti minimi del broker e con il rischio previsto dalla configurazione.
+
+Non bisogna abbassare artificialmente gli stop, aumentare il rischio o forzare i lotti minimi per riuscire ad aprire posizioni.
+
+Prima si costruisce un sistema affidabile. Poi si stabilisce quale capitale sia necessario per utilizzarlo.

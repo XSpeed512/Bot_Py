@@ -57,7 +57,7 @@ class RegimeDetector:
         r = cfg["regime"]
         self.adx_trending  = r["adx_trending_threshold"]
         self.adx_strong    = r["adx_strong_threshold"]
-        self.bbw_ranging   = r["bbw_ranging_threshold"]
+        self.bbw_trending  = r["bbw_trending_ratio"]
         self.atr_hi_mult   = r["atr_high_vol_multiplier"]
         self.atr_lo_mult   = r["atr_low_vol_multiplier"]
         self.lookback      = r["regime_lookback"]
@@ -91,10 +91,11 @@ class RegimeDetector:
         # Compute indicators on all data, read only the last value
         adx_val       = self._adx(df)
         bbw_val       = self._bbw(df)
+        bbw_ratio_val = self._bbw_ratio(df)
         atr_ratio_val = self._atr_ratio(df)
         trend_dir     = self._trend_direction(df)
 
-        return self._classify(adx_val, bbw_val, atr_ratio_val, trend_dir)
+        return self._classify(adx_val, bbw_val, atr_ratio_val, trend_dir, bbw_ratio_val)
 
     # ─── Classification Logic ──────────────────────────────────────
 
@@ -104,15 +105,19 @@ class RegimeDetector:
         bbw: float,
         atr_ratio: float,
         trend_dir: int,
+        bbw_ratio: float,
     ) -> RegimeResult:
         """
         Classificazione regime con priorità esplicita e confidence sempre in [0, 1].
 
+        La larghezza delle bande si misura rispetto alla storia dello stesso simbolo:
+        una soglia assoluta vale per l'oro ma il Forex non la raggiunge quasi mai.
+
         Ordine di priorità (dal più al meno urgente):
           1. High volatility  — sovrascrive tutto, protegge il capitale
           2. Low volatility   — mercato compresso, evita fakeout
-          3. Trending         — ADX forte E BBW ampia: trend confermato
-          4. Ranging          — tutto il resto (ADX basso O BBW stretta)
+          3. Trending         — ADX forte, BBW ampia e direzione definita: trend confermato
+          4. Ranging          — tutto il resto
         """
         # ── 1. High volatility ────────────────────────────────────
         if atr_ratio > self.atr_hi_mult:
@@ -134,9 +139,9 @@ class RegimeDetector:
             )
 
         # ── 3. Trending — ADX forte E BBW ampia ──────────────────
-        if adx >= self.adx_trending and bbw > self.bbw_ranging:
-            regime    = Regime.TRENDING_BULL if trend_dir >= 0 else Regime.TRENDING_BEAR
-            direction = "bullish" if trend_dir >= 0 else "bearish"
+        if adx >= self.adx_trending and bbw_ratio > self.bbw_trending and trend_dir != 0:
+            regime    = Regime.TRENDING_BULL if trend_dir > 0 else Regime.TRENDING_BEAR
+            direction = "bullish" if trend_dir > 0 else "bearish"
             # Scala linearmente da 0.5 (ADX=soglia) a 1.0 (ADX=forte)
             span = max(self.adx_strong - self.adx_trending, 1.0)
             conf = 0.5 + 0.5 * min(1.0, (adx - self.adx_trending) / span)
@@ -155,7 +160,7 @@ class RegimeDetector:
             # ADX alto ma BBW stretta: mercato ambiguo, confidenza ridotta
             conf = max(0.10, 0.40 - (adx - self.adx_trending) / max(self.adx_trending, 1.0) * 0.30)
         # Bonus se BBW molto stretta (consolidamento forte)
-        if bbw <= self.bbw_ranging * 0.5:
+        if bbw_ratio <= self.bbw_trending * 0.5:
             conf = min(1.0, conf + 0.10)
         conf = round(min(1.0, max(0.10, conf)), 3)
         return RegimeResult(
@@ -229,6 +234,14 @@ class RegimeDetector:
         # Normalise by midline to get percentage width
         bbw   = (upper - lower) / mid
         return float(bbw.iloc[-1])
+
+    def _bbw_ratio(self, df: pd.DataFrame) -> float:
+        """BBW corrente / mediana delle ultime `lookback` barre dello stesso simbolo."""
+        close = df["close"]
+        mid   = close.rolling(self.bb_p).mean()
+        width = 2 * self.bb_std * close.rolling(self.bb_p).std(ddof=0) / mid
+        median = float(width.iloc[-self.lookback:].median())
+        return float(width.iloc[-1]) / median if median > 0 else 1.0
 
     def _atr_ratio(self, df: pd.DataFrame) -> float:
         """Current ATR / rolling average ATR."""

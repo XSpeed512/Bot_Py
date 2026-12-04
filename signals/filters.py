@@ -27,6 +27,7 @@ import logging
 from datetime import datetime, timezone
 
 from signals.scoring import Direction, SignalScore
+from strategy.sessions import session_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -284,23 +285,8 @@ class EntryFilterEngine:
         return spread_pct <= self.max_spread_pct
 
     def _session_filter(self, current_time: datetime) -> bool:
-        """
-        Only trade during liquid sessions.
-        Times in UTC.
-        """
-        hour = current_time.hour
-
-        in_london   = 8  <= hour < 17
-        in_new_york = 13 <= hour < 22
-
-        if "london" in self.allowed_sessions and in_london:
-            return True
-        if "new_york" in self.allowed_sessions and in_new_york:
-            return True
-        if "london" not in self.allowed_sessions and "new_york" not in self.allowed_sessions:
-            return True  # No session filter configured
-
-        return False
+        """Only trade during liquid sessions."""
+        return session_allowed(current_time, self.allowed_sessions)
 
     def _macd_confirmation(
         self, df: pd.DataFrame, direction: Direction

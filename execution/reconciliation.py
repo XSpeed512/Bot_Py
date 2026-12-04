@@ -1,22 +1,22 @@
 """
 execution/reconciliation.py
 ============================
-Riconciliazione dei trade all'avvio del bot.
+Allinea il database dei trade allo stato reale di MT5, all'avvio e durante il loop.
 
-Controlla quali trade aperti dal bot sono stati chiusi su MT5
-mentre il bot era offline e aggiorna il database locale.
+  - Una riga resta OPEN finché la history MT5 non conferma la chiusura dell'intero
+    volume: un deal non ancora visibile si ritenta, non si scarta.
+  - Il PnL registrato è netto: profitto, commissioni, swap e fee di tutti i deal.
+  - Le chiusure parziali vengono aggregate nel risultato finale.
+  - Una posizione del bot assente dal DB viene adottata, così resta tracciata.
+  - Se MT5 non risponde non si deduce nulla.
 
-FIX rispetto alla versione precedente:
-  - Accetta tracker come parametro per registrare i trade riconciliati
-    nelle statistiche di self-improvement (era assente)
-  - Tolleranza _determine_exit_reason aumentata (0.00001 → symbol-aware)
-    per gestire correttamente XAUUSD (~0.01) e indici (~0.1)
-  - Aggiunto riconoscimento "trailing_stop" quando SL è stato modificato
-  - market_data passato per recuperare contract_size e calcolare R corretto
+Ogni chiusura aggiorna una sola volta DB, tracker e contatori di rischio, nell'ordine
+in cui i trade si sono chiusi, anche per quelli chiusi mentre il bot era spento.
 """
 
 from __future__ import annotations
 
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -24,250 +24,341 @@ from typing import Optional
 import MetaTrader5 as mt5
 
 from utils.logger import get_logger
-from execution.broker_connector import get_closed_deal_by_ticket, get_positions
+from execution.broker_connector import (
+    PositionSummary,
+    estimate_server_offset,
+    fetch_positions,
+    summarize_position,
+)
 from ai.learning_module import LearningModule
+from risk.sizing import monetary_risk
 
 logger = get_logger(__name__)
+
+_PENDING_LOG_INTERVAL_SECONDS = 600
+_MAX_SERVER_OFFSET_SECONDS    = 14 * 3600
+_MOVED_STOP_MIN_R             = 0.25
+
+_pending_logged_at: dict[int, float] = {}   # ticket → ultimo avviso
 
 
 def reconcile_trades(
     learning_mod: LearningModule,
-    tracker=None,        # PerformanceTracker — opzionale per compatibilità
-    market_data=None,    # MarketData — opzionale, usato per contract_size
+    tracker=None,
+    risk_manager=None,
+    balance: float = 0.0,
 ) -> dict:
     """
-    Riconcilia i trade aperti nel DB al riavvio del bot.
+    Riconcilia DB e MT5. Si può chiamare a ripetizione: i trade già chiusi
+    non vengono più considerati.
 
-    Logica:
-    1. Recupera dal DB tutti i trade segnati come OPEN
-    2. Per ogni trade OPEN:
-       - Controlla se è ancora aperto su MT5
-       - Se NO, recupera il deal chiuso dalla history
-       - Aggiorna il DB con i dati di chiusura
-       - Aggiorna il PerformanceTracker se disponibile
-    3. Restituisce un report con i trade riconciliati
+    Returns
+    -------
+    dict
+        reconciled, still_open, pending, adopted e available.
+        available è False se MT5 non ha risposto e non è stato fatto nulla.
     """
-    logger.info("=" * 60)
-    logger.info("INIZIO RICONCILIAZIONE TRADE")
-    logger.info("=" * 60)
+    report = {"reconciled": 0, "still_open": 0, "pending": 0, "adopted": 0, "available": True}
 
-    open_trades = learning_mod.get_open_trades()
-    logger.info("Trade aperti nel DB: %d", len(open_trades))
+    positions = fetch_positions()
+    if positions is None:
+        logger.warning("Riconciliazione rimandata: posizioni MT5 non disponibili")
+        report["available"] = False
+        return report
+    open_positions = {p.ticket: p for p in positions}
 
-    if not open_trades:
-        logger.info("Nessun trade aperto — riconciliazione completata")
-        return {"reconciled": 0, "still_open": 0, "failed": 0, "trades": []}
+    report["adopted"] = _adopt_untracked_positions(positions, learning_mod)
 
-    current_positions = get_positions()
-    open_tickets = {p.ticket for p in current_positions}
-    logger.info("Posizioni aperte su MT5: %d", len(open_tickets))
-
-    reconciled       = []
-    still_open_count = 0
-    failed_count     = 0
-
-    for trade in open_trades:
-        ticket      = trade.get("ticket")
-        symbol      = trade.get("symbol", "UNKNOWN")
-        direction   = trade.get("direction", "BUY")
-        entry_price = trade.get("entry", 0.0)
-
-        if ticket in open_tickets:
-            logger.debug("Trade %d (%s) ancora aperto su MT5", ticket, symbol)
-            still_open_count += 1
+    closures = []
+    for trade in learning_mod.get_open_trades():
+        ticket = trade.get("ticket")
+        if not ticket:
             continue
 
-        closed_deal = get_closed_deal_by_ticket(ticket)
-
-        if closed_deal is None:
-            logger.warning(
-                "Trade %d (%s) non trovato nella history MT5 — impossibile riconciliare",
-                ticket, symbol,
-            )
-            failed_count += 1
+        position = open_positions.get(ticket)
+        if position is not None:
+            report["still_open"] += 1
+            _record_partial_close(trade, position, learning_mod)
             continue
 
-        exit_price = closed_deal["close_price"]
-        close_time = closed_deal["close_time"]
-        profit     = closed_deal["profit"]
+        summary = summarize_position(ticket)
+        if summary is None or not summary.is_closed:
+            report["pending"] += 1
+            _log_pending(trade, summary)
+            continue
 
-        # FIX: determina exit_reason con tolleranza symbol-aware
-        exit_reason = _determine_exit_reason(trade, exit_price, symbol)
+        _pending_logged_at.pop(ticket, None)
+        closures.append((trade, summary))
 
-        # Converti close_time a ISO
-        if isinstance(close_time, (int, float)):
-            close_dt       = datetime.fromtimestamp(close_time, tz=timezone.utc)
-            close_time_iso = close_dt.isoformat()
-        else:
-            close_time_iso = str(close_time) if close_time else datetime.now(tz=timezone.utc).isoformat()
+    closures.sort(key=lambda item: item[1].close_time)
+    for trade, summary in closures:
+        if _apply_closure(trade, summary, learning_mod, tracker, risk_manager, balance):
+            report["reconciled"] += 1
 
-        updated = learning_mod.update_closed_trade(
-            ticket=ticket,
-            exit_price=exit_price,
-            close_time=close_time_iso,
-            exit_reason=exit_reason,
-            pnl=profit,
+    return report
+
+
+def _apply_closure(
+    trade: dict,
+    summary: PositionSummary,
+    learning_mod: LearningModule,
+    tracker,
+    risk_manager,
+    balance: float,
+) -> bool:
+    net         = summary.net_profit
+    r_multiple  = _net_r_multiple(trade, summary)
+    exit_reason = determine_exit_reason(trade, summary)
+    close_time  = _server_time_to_iso(summary.close_time, _server_offset_for(trade, summary))
+
+    updated = learning_mod.update_closed_trade(
+        ticket=summary.position_id,
+        exit_price=summary.avg_exit_price,
+        close_time=close_time,
+        exit_reason=exit_reason,
+        pnl=net,
+        gross_pnl=summary.gross_profit,
+        commission=summary.commission,
+        swap=summary.swap,
+        fee=summary.fee,
+        closed_volume=summary.closed_volume,
+        r_multiple=r_multiple,
+        entry_price=summary.avg_entry_price,
+        lot_size=summary.entry_volume,
+    )
+    if not updated:
+        return False
+
+    logger.info(
+        "Trade chiuso: %s ticket=%d [%s] %s | netto=%.2f (lordo=%.2f comm=%.2f swap=%.2f fee=%.2f) "
+        "| R=%.2f | %s | ingresso=%.5f uscita=%.5f volume=%.2f",
+        summary.symbol, summary.position_id, trade.get("strategy"), trade.get("direction"),
+        net, summary.gross_profit, summary.commission, summary.swap, summary.fee,
+        r_multiple, exit_reason, summary.avg_entry_price, summary.avg_exit_price,
+        summary.closed_volume,
+    )
+
+    if tracker is not None:
+        _register_in_tracker(tracker, trade, summary, r_multiple, close_time, exit_reason, balance)
+    if risk_manager is not None:
+        risk_manager.update_after_trade(was_winner=net > 0)
+    return True
+
+
+def _record_partial_close(trade: dict, position, learning_mod: LearningModule) -> None:
+    closed = round((trade.get("lot_size") or 0.0) - position.volume, 8)
+    if closed <= 0 or abs(closed - (trade.get("closed_volume") or 0.0)) < 1e-8:
+        return
+    if learning_mod.update_partial_close(position.ticket, closed):
+        logger.info(
+            "Chiusura parziale: %s ticket=%d | chiusi %.2f lotti, restano %.2f",
+            position.symbol, position.ticket, closed, position.volume,
         )
 
-        if updated:
-            reconciled.append({
-                "ticket":     ticket,
-                "symbol":     symbol,
-                "direction":  direction,
-                "entry":      entry_price,
-                "exit":       exit_price,
-                "pnl":        profit,
-                "reason":     exit_reason,
-                "close_time": close_time_iso,
-            })
-            logger.info(
-                "✅ Riconciliato | %s ticket=%d dir=%s entry=%.5f exit=%.5f pnl=%.2f reason=%s",
-                symbol, ticket, direction, entry_price, exit_price, profit, exit_reason,
+
+def _log_pending(trade: dict, summary: Optional[PositionSummary]) -> None:
+    ticket = trade["ticket"]
+    now    = time.monotonic()
+    last   = _pending_logged_at.get(ticket)
+    if last is not None and now - last < _PENDING_LOG_INTERVAL_SECONDS:
+        return
+    _pending_logged_at[ticket] = now
+    logger.warning(
+        "%s ticket=%d: non più aperto su MT5 ma %s — nuovo tentativo in corso",
+        trade.get("symbol"), ticket,
+        "history senza deal di ingresso" if summary is None
+        else f"chiusi solo {summary.closed_volume:.2f} lotti su {summary.entry_volume:.2f}",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Posizioni non presenti nel DB
+# ---------------------------------------------------------------------------
+
+def _adopt_untracked_positions(positions: list, learning_mod: LearningModule) -> int:
+    """
+    Registra le posizioni del bot assenti dal DB: esito d'invio incerto,
+    oppure interruzione tra l'ordine e la scrittura sul DB.
+    """
+    adopted = 0
+    for position in positions:
+        if learning_mod.has_trade(position.ticket):
+            continue
+
+        is_buy     = position.type == mt5.ORDER_TYPE_BUY
+        stop_loss  = _opening_stop_loss(position)
+        risk_amount = (
+            monetary_risk(position.symbol, is_buy, position.volume, position.price_open, stop_loss)
+            if stop_loss else None
+        )
+
+        offset    = estimate_server_offset()
+        open_time = (
+            _server_time_to_iso(position.time, offset) if offset is not None
+            else datetime.now(tz=timezone.utc).isoformat(timespec="seconds")
+        )
+
+        row_id = learning_mod.record_trade_open(
+            symbol=position.symbol,
+            direction="BUY" if is_buy else "SELL",
+            entry_price=position.price_open,
+            sl=stop_loss,
+            tp=position.tp,
+            volume=position.volume,
+            ticket=position.ticket,
+            strategy="unknown",
+            risk_amount=risk_amount,
+            open_time=open_time,
+            notes="Adottata dalla riconciliazione",
+        )
+        if row_id is not None:
+            adopted += 1
+            logger.warning(
+                "%s ticket=%d: posizione assente dal DB, adottata (SL iniziale %.5f)",
+                position.symbol, position.ticket, stop_loss,
             )
+    return adopted
 
-            # FIX: registra anche nel PerformanceTracker se disponibile
-            if tracker is not None:
-                _register_in_tracker(
-                    tracker, trade, exit_price, profit, close_time_iso, exit_reason, market_data
-                )
-        else:
-            logger.error("❌ Errore update DB | %s ticket=%d", symbol, ticket)
-            failed_count += 1
 
-    logger.info("=" * 60)
-    logger.info("RISULTATI RICONCILIAZIONE")
-    logger.info("  Riconciliati:   %d", len(reconciled))
-    logger.info("  Ancora aperti:  %d", still_open_count)
-    logger.info("  Falliti:        %d", failed_count)
-    logger.info("=" * 60)
+def _opening_stop_loss(position) -> float:
+    """SL dell'ordine di apertura; se manca, quello attuale della posizione."""
+    orders = mt5.history_orders_get(position=position.ticket)
+    if orders:
+        opening = min(orders, key=lambda o: (o.time_setup_msc, o.ticket))
+        if opening.sl:
+            return opening.sl
+    return position.sl
 
-    return {
-        "reconciled": len(reconciled),
-        "still_open": still_open_count,
-        "failed":     failed_count,
-        "trades":     reconciled,
-    }
 
+# ---------------------------------------------------------------------------
+# Metriche
+# ---------------------------------------------------------------------------
+
+def _net_r_multiple(trade: dict, summary: PositionSummary) -> float:
+    """PnL netto diviso per il rischio monetario iniziale della posizione."""
+    risk = trade.get("risk_amount")
+    if not risk:
+        stop_loss = trade.get("stop_loss")
+        if stop_loss:
+            is_buy = (trade.get("direction") or "BUY").upper() == "BUY"
+            risk = monetary_risk(
+                summary.symbol, is_buy, summary.entry_volume, summary.avg_entry_price, stop_loss
+            )
+    if not risk:
+        logger.warning("ticket=%d: rischio iniziale non disponibile, R=0", summary.position_id)
+        return 0.0
+    return summary.net_profit / risk
+
+
+def determine_exit_reason(trade: dict, summary: PositionSummary) -> str:
+    """Il motivo viene dal deal di uscita, non dalla distanza del prezzo dai livelli."""
+    reason = summary.close_reason
+    if reason == mt5.DEAL_REASON_TP:
+        return "take_profit"
+    if reason == mt5.DEAL_REASON_SL:
+        return "trailing_stop" if _stop_was_moved(trade, summary) else "stop_loss"
+    if reason == mt5.DEAL_REASON_SO:
+        return "stop_out"
+    if reason == mt5.DEAL_REASON_EXPERT:
+        return "bot_close"
+    if reason in (mt5.DEAL_REASON_CLIENT, mt5.DEAL_REASON_MOBILE, mt5.DEAL_REASON_WEB):
+        return "manual"
+    return "other"
+
+
+def _stop_was_moved(trade: dict, summary: PositionSummary) -> bool:
+    initial_sl = trade.get("stop_loss") or 0.0
+    if not initial_sl:
+        return False
+    initial_risk = abs(summary.avg_entry_price - initial_sl)
+    is_buy       = (trade.get("direction") or "BUY").upper() == "BUY"
+    improvement  = (
+        summary.avg_exit_price - initial_sl if is_buy
+        else initial_sl - summary.avg_exit_price
+    )
+    return improvement > initial_risk * _MOVED_STOP_MIN_R
+
+
+# ---------------------------------------------------------------------------
+# Tempi
+# ---------------------------------------------------------------------------
+
+def _server_offset_for(trade: dict, summary: PositionSummary) -> int:
+    """
+    Scarto tra ora del server e UTC. Il confronto tra l'apertura nel DB (UTC) e il
+    deal di ingresso (ora del server) funziona anche a mercato chiuso e usa lo
+    scarto valido in quel periodo. Il tick corrente è il ripiego.
+    """
+    try:
+        opened = datetime.fromisoformat(trade.get("open_time") or "")
+        if opened.tzinfo is None:
+            opened = opened.replace(tzinfo=timezone.utc)
+        offset = round((summary.open_time - opened.timestamp()) / 1800) * 1800
+        if abs(offset) <= _MAX_SERVER_OFFSET_SECONDS:
+            return offset
+    except ValueError:
+        pass
+
+    offset = estimate_server_offset()
+    if offset is not None:
+        return offset
+    logger.warning("ticket=%d: scarto dell'ora del server sconosciuto", summary.position_id)
+    return 0
+
+
+def _server_time_to_iso(server_time: int, offset: int) -> str:
+    return datetime.fromtimestamp(server_time - offset, tz=timezone.utc).isoformat()
+
+
+# ---------------------------------------------------------------------------
+# Tracker
+# ---------------------------------------------------------------------------
 
 def _register_in_tracker(
     tracker,
     trade: dict,
-    exit_price: float,
-    profit: float,
-    close_time_iso: str,
+    summary: PositionSummary,
+    r_multiple: float,
+    close_time: str,
     exit_reason: str,
-    market_data,
+    balance: float,
 ) -> None:
-    """
-    Registra un trade riconciliato nel PerformanceTracker.
-    Importa TradeRecord qui per evitare dipendenze circolari.
-    """
+    # Un errore qui non deve fermare la riconciliazione: il DB è già aggiornato
     try:
         from self_improve.tracker import TradeRecord
 
-        symbol    = trade.get("symbol", "UNKNOWN")
-        entry     = trade.get("entry", 0.0)
-        sl        = trade.get("stop_loss", 0.0)
-        volume    = trade.get("lot_size", 0.0)
-        direction = trade.get("direction", "BUY").lower()
-        regime    = trade.get("regime") or "unknown"
-
-        sl_dist = abs(entry - sl)
-
-        # Contract size da MT5
-        contract_size = 100000  # default forex
-        if market_data is not None:
-            try:
-                info = mt5.symbol_info(symbol)
-                if info:
-                    contract_size = info.trade_contract_size
-            except Exception:
-                pass
-
-        r_mult = (
-            profit / (sl_dist * volume * contract_size)
-            if sl_dist > 0 and volume > 0 and contract_size > 0
-            else 0.0
-        )
-
-        # Balance corrente dal tracker (approssimato)
-        current_balance = tracker.current_balance if tracker.current_balance > 0 else 0.0
+        net = summary.net_profit
+        current_balance = balance if balance > 0 else tracker.current_balance
+        capital_before  = current_balance - net
 
         record = TradeRecord(
             trade_id=str(uuid.uuid4())[:8],
-            symbol=symbol,
-            direction=direction,
-            regime=regime,
-            entry_price=entry,
-            exit_price=exit_price,
-            position_size=volume,
-            stop_loss=sl,
-            take_profit=trade.get("take_profit", 0.0),
-            pnl=round(profit, 2),
-            pnl_pct=profit / (entry * volume) if entry > 0 and volume > 0 else 0.0,
-            r_multiple=round(r_mult, 3),
+            symbol=summary.symbol,
+            direction=(trade.get("direction") or "BUY").lower(),
+            regime=trade.get("regime") or "unknown",
+            entry_price=summary.avg_entry_price,
+            exit_price=summary.avg_exit_price,
+            position_size=summary.entry_volume,
+            stop_loss=trade.get("stop_loss") or 0.0,
+            take_profit=trade.get("take_profit") or 0.0,
+            pnl=round(net, 2),
+            pnl_pct=net / capital_before if capital_before > 0 else 0.0,
+            r_multiple=round(r_multiple, 3),
             duration_bars=0,
-            entry_time=trade.get("open_time", ""),
-            exit_time=close_time_iso,
+            entry_time=trade.get("open_time") or "",
+            exit_time=close_time,
             confidence=trade.get("confidence") or 0.0,
-            trade_quality=0.0,
-            risk_score=0.0,
-            was_winner=profit > 0,
+            trade_quality=trade.get("trade_quality") or 0.0,
+            risk_score=trade.get("risk_score") or 0.0,
+            trend_score=trade.get("trend_score") or 0.0,
+            momentum_score=trade.get("momentum_score") or 0.0,
+            volume_score=trade.get("volume_score") or 0.0,
+            structure_score=trade.get("structure_score") or 0.0,
+            volatility_score=trade.get("volatility_score") or 0.0,
+            strategy=trade.get("strategy") or "unknown",
+            was_winner=net > 0,
             exit_reason=exit_reason,
         )
         tracker.record_trade(record, current_balance)
-
-    except Exception as e:
-        logger.error("_register_in_tracker errore: %s", e)
-
-
-def _determine_exit_reason(trade: dict, exit_price: float, symbol: str = "") -> str:
-    """
-    Determina il motivo della chiusura basandosi su entry, SL, TP e exit_price.
-
-    FIX: tolleranza symbol-aware invece di 0.00001 fisso.
-    - Forex (EURUSD, GBPUSD): tolleranza = 0.0001  (1 pip)
-    - XAUUSD: tolleranza = 0.10  (10 cents)
-    - Indici (US500, USTEC, US30): tolleranza = 0.50
-
-    Aggiunto: riconoscimento trailing_stop quando SL sembra spostato
-    (exit tra entry e SL originale per LONG, o viceversa per SHORT).
-    """
-    entry     = trade.get("entry", 0.0)
-    sl        = trade.get("stop_loss", 0.0)
-    tp        = trade.get("take_profit", 0.0)
-    direction = trade.get("direction", "BUY").upper()
-
-    # Tolleranza symbol-aware
-    sym_upper = symbol.upper()
-    if "XAU" in sym_upper or "GOLD" in sym_upper:
-        tolerance = 0.10
-    elif any(idx in sym_upper for idx in ["US500", "USTEC", "US30", "XUS", "NAS", "SPX", "DOW"]):
-        tolerance = 0.50
-    elif "JPY" in sym_upper:
-        tolerance = 0.010   # JPY ha meno decimali
-    else:
-        tolerance = 0.0002  # Standard forex: ~2 pip
-
-    if direction == "BUY":
-        if tp > 0 and abs(exit_price - tp) < tolerance:
-            return "take_profit"
-        if sl > 0 and abs(exit_price - sl) < tolerance:
-            return "stop_loss"
-        # Trailing stop: chiuso in perdita ma sopra lo SL originale (SL era stato spostato)
-        if sl > 0 and exit_price < entry and exit_price > sl:
-            return "trailing_stop"
-        if exit_price < entry:
-            return "stop_loss"
-        return "manual"
-    else:  # SELL
-        if tp > 0 and abs(exit_price - tp) < tolerance:
-            return "take_profit"
-        if sl > 0 and abs(exit_price - sl) < tolerance:
-            return "stop_loss"
-        # Trailing stop per SHORT
-        if sl > 0 and exit_price > entry and exit_price < sl:
-            return "trailing_stop"
-        if exit_price > entry:
-            return "stop_loss"
-        return "manual"
+    except Exception as exc:
+        logger.error("_register_in_tracker errore: %s", exc)

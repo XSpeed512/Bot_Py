@@ -8,11 +8,14 @@ Two responsibilities:
      - win rate, expectancy, profit factor, Sharpe, drawdown
      - per-setup-type breakdowns (which regime + direction works best)
 
-  2. ADAPT parameters over time without overfitting
+  2. PROPOSE parameter changes without applying them
      - Uses Exponential Moving Average scoring per setup type
-     - Adjusts configurable thresholds toward observed optimal values
      - Adaptation rate is small (max 5% shift per cycle) for stability
-     - Requires minimum trade count before any adaptation fires
+     - Requires minimum trade count before any proposal
+     - self_improve/adaptation.py decides whether a proposal goes live
+
+Each dataset (demo, live) has its own state file: simulated results and results
+from older versions of the bot never feed the live statistics.
 
 Design philosophy:
   - No ML models, no external APIs
@@ -31,6 +34,8 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+
+import config
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +60,7 @@ class TradeRecord:
     confidence: float
     trade_quality: float
     risk_score: float
+    strategy: str = "unknown"
     # Component scores at entry
     trend_score: float = 0.0
     momentum_score: float = 0.0
@@ -63,7 +69,8 @@ class TradeRecord:
     volatility_score: float = 0.0
     # Outcome
     was_winner: bool = False
-    exit_reason: str = "unknown"   # sl_hit | tp_hit | trailing | manual
+    exit_reason: str = "unknown"   # stop_loss | take_profit | trailing_stop | end_of_data | ...
+    dataset: str = "unknown"       # demo | live | backtest
 
 
 @dataclass
@@ -108,7 +115,7 @@ class PerformanceSnapshot:
 
 class PerformanceTracker:
 
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, strategy_filter: Optional[str] = None, dataset: str = "backtest"):
         si = cfg["self_improve"]
         pf = cfg["performance"]
 
@@ -120,7 +127,12 @@ class PerformanceTracker:
         self.tunable              = si["tunable"]
         self.bounds               = si["bounds"]
 
-        self.track_file           = pf["track_file"]
+        self.dataset              = dataset
+        self.track_file           = pf["track_file"].format(dataset=dataset)
+        self.recent_trades        = si["recent_trades"]
+        self.min_new_trades       = si["min_new_trades"]
+        self.min_rr               = si["min_rr"]
+        self.on_multiplier_change = None  # Chiamata quando cambia il moltiplicatore di un setup
         self.min_sharpe_warn      = pf["min_sharpe_warn"]
         self.min_wr_warn          = pf["min_win_rate_warn"]
         self.max_dd_warn          = pf["max_drawdown_warn"]
@@ -131,7 +143,9 @@ class PerformanceTracker:
         self.balance_curve: list[float] = []
         self.peak_balance: float = 0.0
         self.current_balance: float = 0.0
-        self.last_retune_time: Optional[datetime] = None
+        self.last_retune_time: Optional[datetime] = None  # legacy — mantenuto per compatibilità
+        # Retune time per-strategia — chiave: strategy_name o "_global"
+        self._last_retune_per_strategy: dict[str, datetime] = {}
 
         self._load_state()
 
@@ -139,6 +153,8 @@ class PerformanceTracker:
 
     def record_trade(self, trade: TradeRecord, current_balance: float) -> None:
         """Add a completed trade and update all statistics."""
+        trade.dataset  = self.dataset
+        trade.strategy = self._normalize_strategy(trade.strategy)
         self.trades.append(trade)
         self.balance_curve.append(current_balance)
         self.current_balance = current_balance
@@ -160,89 +176,164 @@ class PerformanceTracker:
             self.win_rate * 100, self.expectancy
         )
 
-    def should_adapt(self) -> bool:
-        """Return True if it's time to run the adaptation cycle."""
+    def should_adapt(self, strategy_name: Optional[str] = None) -> bool:
+        """
+        Return True se è il momento di valutare una proposta di parametri.
+
+        Se strategy_name è passato, verifica che quella specifica strategia
+        abbia almeno min_trades completati — ogni strategia adatta i propri
+        parametri in modo indipendente dopo i propri 20 trade.
+        Se strategy_name è None, controlla il totale globale (comportamento legacy).
+        """
         if not self.enabled:
             return False
-        if len(self.trades) < self.min_trades:
+
+        trades_to_check = self._filter_trades(strategy_name) if strategy_name else self.trades
+        if len(trades_to_check) < self.min_trades:
             return False
-        if self.last_retune_time is None:
+
+        # Ultimo retune per questa strategia (o globale se strategy_name è None)
+        retune_key = strategy_name or "_global"
+        last_retune = self._last_retune_per_strategy.get(retune_key)
+        if last_retune is None:
             return True
-        hours_since = (datetime.now(tz=timezone.utc) - self.last_retune_time).total_seconds() / 3600
+        since = last_retune.isoformat()
+        if sum(1 for t in trades_to_check if t.exit_time > since) < self.min_new_trades:
+            return False
+        hours_since = (datetime.now(tz=timezone.utc) - last_retune).total_seconds() / 3600
         return hours_since >= self.retune_interval_h
 
-    def adapt_parameters(self, current_cfg: dict) -> dict:
+    def mark_retuned(self, strategy_name: str) -> None:
+        """Da chiamare dopo aver valutato una strategia: riparte l'attesa per la successiva."""
+        self._last_retune_per_strategy[strategy_name] = datetime.now(tz=timezone.utc)
+        self._save_state()
+
+    def strategy_trades(self, strategy_name: str) -> list[TradeRecord]:
+        return self._filter_trades(strategy_name)
+
+    def propose_parameters(self, block: dict, strategy_name: str) -> dict:
         """
-        Adjust configurable parameters based on recent performance.
-        Returns the updated config dict.
+        Variante dei parametri suggerita dai trade recenti. Non modifica nulla:
+        decide AdaptationManager, e solo dopo un confronto su dati successivi.
 
-        Adaptation logic:
-          - For each tunable parameter, compute the "optimal" direction
-            based on what correlates with better win rate / expectancy
-          - Nudge the parameter by at most `adaptation_rate` per cycle
-          - Clamp to configured bounds
+        Regole:
+          - media per trade negativa → soglia di confidence più alta;
+          - media nettamente positiva → soglia un po' più bassa;
+          - media negativa e troppe uscite allo stop iniziale → stop più largo;
+          - take profit raggiunto di rado → più vicino, spesso → più lontano.
 
-        This is NOT gradient descent. It is simple directional nudging
-        based on clear statistical signals. Transparent and auditable.
+        Restituisce {"params": solo i valori cambiati, "reasons": perché, "stats": su quali dati}.
         """
-        if not self.should_adapt():
-            return current_cfg
+        recent = self._filter_trades(strategy_name)[-self.recent_trades:]
+        if not recent:
+            return {"params": {}, "reasons": {}, "stats": {}}
 
-        logger.info("Running parameter adaptation cycle (trades: %d)", len(self.trades))
-        self.last_retune_time = datetime.now(tz=timezone.utc)
+        n          = len(recent)
+        expectancy = sum(t.r_multiple for t in recent) / n
+        sl_share   = sum(1 for t in recent if t.exit_reason == "stop_loss") / n
+        tp_share   = sum(1 for t in recent if t.exit_reason == "take_profit") / n
 
-        updated = current_cfg.copy()
+        targets: dict[str, float] = {}
+        reasons: dict[str, str] = {}
 
-        # Win rate over last 30 trades
-        recent = self.trades[-30:]
-        recent_wr = sum(1 for t in recent if t.was_winner) / len(recent) if recent else 0.5
+        confidence = block.get("min_confidence")
+        if confidence is not None and expectancy < 0:
+            targets["min_confidence"] = confidence + 3.0
+            reasons["min_confidence"] = "media per trade negativa: più selettivi"
+        elif confidence is not None and expectancy > 0.3:
+            targets["min_confidence"] = confidence - 1.0
+            reasons["min_confidence"] = "media per trade alta: si può selezionare meno"
 
-        # --- Confidence threshold ---
-        # If win rate is high, we can be slightly more selective (raise threshold)
-        # If win rate is low, loosen slightly to not starve the system
-        if "scoring.min_confidence" in self.tunable:
-            key     = "scoring.min_confidence"
-            current = updated["scoring"]["min_confidence"]
-            target  = current + (5.0 if recent_wr > 0.55 else -3.0)
-            updated["scoring"]["min_confidence"] = self._clamp_adapt(current, target, key)
+        sl = block.get("sl_atr_multiplier")
+        if sl is not None and sl_share > 0.65 and expectancy < 0:
+            targets["sl_atr_multiplier"] = sl + 0.1
+            reasons["sl_atr_multiplier"] = "troppe uscite allo stop iniziale"
 
-        # --- RSI thresholds ---
-        # If momentum_score correlates poorly with wins, adjust RSI bands
-        if "indicators.rsi_oversold" in self.tunable:
-            key     = "indicators.rsi_oversold"
-            current = updated["indicators"]["rsi_oversold"]
-            # Check if long trades with low RSI won more often
-            long_rsi_wins = self._score_correlation("momentum_score", long_only=True)
-            target = current + (2.0 if long_rsi_wins < 0.45 else -1.0)
-            updated["indicators"]["rsi_oversold"] = self._clamp_adapt(current, target, key)
+        tp = block.get("tp_atr_multiplier")
+        if tp is not None and not block.get("tp_from_strategy"):
+            if tp_share < 0.15:
+                targets["tp_atr_multiplier"] = tp - 0.1
+                reasons["tp_atr_multiplier"] = "take profit raggiunto di rado"
+            elif tp_share > 0.40:
+                targets["tp_atr_multiplier"] = tp + 0.1
+                reasons["tp_atr_multiplier"] = "take profit raggiunto spesso"
 
-        if "indicators.rsi_overbought" in self.tunable:
-            key     = "indicators.rsi_overbought"
-            current = updated["indicators"]["rsi_overbought"]
-            short_rsi_wins = self._score_correlation("momentum_score", long_only=False)
-            target  = current + (-2.0 if short_rsi_wins < 0.45 else +1.0)
-            updated["indicators"]["rsi_overbought"] = self._clamp_adapt(current, target, key)
+        params = {
+            key: self._limited_step(block[key], target, key)
+            for key, target in targets.items()
+        }
+        params = {k: v for k, v in params.items() if abs(v - block[k]) > 1e-9}
 
-        # --- ATR SL multiplier ---
-        # If most losses are from SL being too tight, widen slightly
-        if "risk.atr_sl_multiplier" in self.tunable:
-            key       = "risk.atr_sl_multiplier"
-            current   = updated["risk"]["atr_sl_multiplier"]
-            sl_hit_pct = sum(1 for t in recent if t.exit_reason == "sl_hit") / max(len(recent), 1)
-            target    = current + (0.1 if sl_hit_pct > 0.65 else -0.05)
-            updated["risk"]["atr_sl_multiplier"] = self._clamp_adapt(current, target, key)
+        # Il RiskEngine rifiuterebbe ogni trade sotto questo rapporto
+        if not block.get("tp_from_strategy"):
+            new_tp = params.get("tp_atr_multiplier", tp)
+            new_sl = params.get("sl_atr_multiplier", sl)
+            if new_tp is not None and new_sl and new_tp / new_sl < self.min_rr:
+                params.pop("tp_atr_multiplier", None)
+                params.pop("sl_atr_multiplier", None)
 
-        # --- ATR TP multiplier ---
-        if "risk.atr_tp_multiplier" in self.tunable:
-            key     = "risk.atr_tp_multiplier"
-            current = updated["risk"]["atr_tp_multiplier"]
-            tp_hit_pct = sum(1 for t in recent if t.exit_reason == "tp_hit" and t.was_winner) / max(len(recent), 1)
-            # If TP is being hit easily, push it further; if rarely hit, pull closer
-            target  = current + (0.1 if tp_hit_pct < 0.3 else -0.05)
-            updated["risk"]["atr_tp_multiplier"] = self._clamp_adapt(current, target, key)
+        return {
+            "params":  params,
+            "reasons": {k: reasons[k] for k in params},
+            "stats": {
+                "trades":     n,
+                "expectancy": round(expectancy, 3),
+                "stop_share": round(sl_share, 3),
+                "tp_share":   round(tp_share, 3),
+            },
+        }
 
-        logger.info("Adaptation complete. Changes applied.")
-        return updated
+    def get_per_strategy_stats(self) -> dict[str, dict]:
+        """
+        Restituisce un riepilogo statistico per ogni strategia che ha almeno 1 trade.
+        Utile per logging, dashboard, e diagnostica.
+
+        Returns
+        -------
+        dict  chiave = strategy_name,  valore = {
+            "trades": int,
+            "win_rate": float,
+            "expectancy": float,     # R medio per trade
+            "total_pnl": float,
+            "best_setup": str,       # setup (regime×direction) migliore
+            "worst_setup": str,
+            "ready_to_adapt": bool,  # Ha raggiunto i 20 trade minimi
+        }
+        """
+        all_strategy_names: set[str] = set()
+        for t in self.trades:
+            all_strategy_names.add(self._normalize_strategy(getattr(t, "strategy", "unknown")))
+
+        result = {}
+        for strat in sorted(all_strategy_names):
+            strat_trades = self._filter_trades(strat)
+            if not strat_trades:
+                continue
+
+            wins      = sum(1 for t in strat_trades if t.was_winner)
+            total_r   = sum(t.r_multiple for t in strat_trades)
+            total_pnl = sum(t.pnl for t in strat_trades)
+            n         = len(strat_trades)
+
+            # Setup migliore/peggiore solo per questa strategia
+            strat_setups = {
+                k: v for k, v in self.setup_stats.items()
+                if k.startswith(f"{strat}|") and v.total_trades >= 3
+            }
+            best_setup  = max(strat_setups, key=lambda k: strat_setups[k].ema_score, default="—")
+            worst_setup = min(strat_setups, key=lambda k: strat_setups[k].ema_score, default="—")
+
+            result[strat] = {
+                "trades":         n,
+                "win_rate":       round(wins / n, 3),
+                "expectancy":     round(total_r / n, 3),
+                "total_pnl":      round(total_pnl, 2),
+                "best_setup":     best_setup.split("|")[-1] if "|" in best_setup else best_setup,
+                "worst_setup":    worst_setup.split("|")[-1] if "|" in worst_setup else worst_setup,
+                "ready_to_adapt": n >= self.min_trades,
+            }
+
+        return result
 
     def get_snapshot(self) -> PerformanceSnapshot:
         """Return a full performance snapshot."""
@@ -262,14 +353,17 @@ class PerformanceTracker:
             worst_setup=worst,
         )
 
-    def setup_confidence_multiplier(self, regime: str, direction: str) -> float:
+    def setup_confidence_multiplier(self, regime: str, direction: str, strategy: Optional[str] = None) -> float:
         """
         Returns a multiplier (0.8–1.2) for the confidence threshold
         based on how well this specific setup has performed historically.
         Better-performing setups get a slightly lower bar.
         """
-        key = f"{regime}_{direction}"
-        stats = self.setup_stats.get(key)
+        strategy_name = (strategy or "unknown").strip() or "unknown"
+        direction_key = self._normalize_direction(direction)
+        key = f"{strategy_name}|{regime}_{direction_key}"
+        alt_key = f"{regime}_{direction_key}"
+        stats = self.setup_stats.get(key) or self.setup_stats.get(alt_key)
         if stats is None or stats.total_trades < 5:
             return 1.0  # Not enough data → neutral
 
@@ -342,9 +436,12 @@ class PerformanceTracker:
     # ─── Internal ─────────────────────────────────────────────────
 
     def _update_setup_stats(self, trade: TradeRecord) -> None:
-        key = f"{trade.regime}_{trade.direction}"
+        strategy_name = self._normalize_strategy(getattr(trade, "strategy", "unknown"))
+        direction_name = self._normalize_direction(getattr(trade, "direction", "unknown"))
+        key = f"{strategy_name}|{trade.regime}_{direction_name}"
         if key not in self.setup_stats:
             self.setup_stats[key] = SetupStats(setup_key=key)
+        multiplier_before = self.setup_confidence_multiplier(trade.regime, direction_name, strategy_name)
 
         stats = self.setup_stats[key]
         stats.total_trades += 1
@@ -373,32 +470,52 @@ class PerformanceTracker:
         stats.ema_score = decay * stats.ema_score + (1 - decay) * trade_score
         stats.last_updated = datetime.now(tz=timezone.utc).isoformat()
 
-    def _score_correlation(self, score_field: str, long_only: bool = True) -> float:
-        """Win rate for trades where a specific score was above median."""
-        direction = "long" if long_only else "short"
-        relevant  = [t for t in self.trades if t.direction == direction]
-        if len(relevant) < 10:
-            return 0.5
+        multiplier_after = self.setup_confidence_multiplier(trade.regime, direction_name, strategy_name)
+        if multiplier_after != multiplier_before and self.on_multiplier_change:
+            self.on_multiplier_change({
+                "strategy":  strategy_name,
+                "setup":     key,
+                "from":      multiplier_before,
+                "to":        multiplier_after,
+                "ema_score": round(stats.ema_score, 2),
+                "trades":    stats.total_trades,
+            })
 
-        scores = [getattr(t, score_field, 50.0) for t in relevant]
-        median = sorted(scores)[len(scores) // 2]
-        high_score_trades = [t for t, s in zip(relevant, scores) if s >= median]
+    @staticmethod
+    def _normalize_direction(direction: str) -> str:
+        if direction is None:
+            return "unknown"
+        normalized = str(direction).strip().lower()
+        if normalized in {"buy", "long"}:
+            return "long"
+        if normalized in {"sell", "short"}:
+            return "short"
+        return normalized
 
-        if not high_score_trades:
-            return 0.5
-        return sum(1 for t in high_score_trades if t.was_winner) / len(high_score_trades)
+    @staticmethod
+    def _normalize_strategy(strategy: Optional[str]) -> str:
+        if strategy is None:
+            return "unknown"
+        return config.canonical_strategy_name(strategy)
 
-    def _clamp_adapt(self, current: float, target: float, key: str) -> float:
-        """Nudge current toward target by at most adaptation_rate, then clamp to bounds."""
-        bounds = self.bounds.get(key)
-        if bounds is None:
-            return current
+    def _filter_trades(self, strategy_filter: Optional[str] = None) -> list[TradeRecord]:
+        if strategy_filter is None:
+            return list(self.trades)
+        strategy_name = self._normalize_strategy(strategy_filter)
+        return [
+            trade for trade in self.trades
+            if self._normalize_strategy(getattr(trade, "strategy", "unknown")) == strategy_name
+        ]
 
-        # Max change per cycle
+    def _limited_step(self, current: float, target: float, key: str) -> float:
+        """Avvicina current a target di al massimo adaptation_rate, entro i limiti."""
         max_delta = abs(current) * self.adaptation_rate
         change    = max(-max_delta, min(max_delta, target - current))
         new_val   = current + change
-        return max(bounds[0], min(bounds[1], new_val))
+        bounds = self.bounds.get(key)
+        if bounds is not None:
+            new_val = max(bounds[0], min(bounds[1], new_val))
+        return round(new_val, 4)
 
     def _check_performance_warnings(self) -> None:
         if len(self.trades) < 20:
@@ -429,12 +546,17 @@ class PerformanceTracker:
         try:
             Path(self.track_file).parent.mkdir(parents=True, exist_ok=True)
             state = {
+                "dataset":         self.dataset,
                 "trades":          [asdict(t) for t in self.trades[-500:]],  # Keep last 500
                 "setup_stats":     {k: asdict(v) for k, v in self.setup_stats.items()},
                 "balance_curve":   self.balance_curve[-1000:],
                 "peak_balance":    self.peak_balance,
                 "current_balance": self.current_balance,
                 "last_retune":     self.last_retune_time.isoformat() if self.last_retune_time else None,
+                # Per-strategy retune times
+                "last_retune_per_strategy": {
+                    k: v.isoformat() for k, v in self._last_retune_per_strategy.items()
+                },
             }
             with open(self.track_file, "w") as f:
                 json.dump(state, f, indent=2)
@@ -447,14 +569,51 @@ class PerformanceTracker:
         try:
             with open(self.track_file) as f:
                 state = json.load(f)
-            self.trades          = [TradeRecord(**t) for t in state.get("trades", [])]
+            if state.get("dataset", self.dataset) != self.dataset:
+                logger.critical(
+                    "%s contiene il dataset '%s', atteso '%s': non viene caricato",
+                    self.track_file, state.get("dataset"), self.dataset,
+                )
+                return
+            # Carica i trade — assicura campo strategy presente (retrocompatibilità 58 trade legacy)
+            raw_trades = state.get("trades", [])
+            self.trades = []
+            for t in raw_trades:
+                if "strategy" not in t or not t["strategy"]:
+                    t["strategy"] = "trend_following"  # i 58 trade originali erano tutti trend
+                # Assicura i campi score presenti (retrocompatibilità)
+                for score_field in ("trend_score", "momentum_score", "volume_score",
+                                    "structure_score", "volatility_score"):
+                    t.setdefault(score_field, 0.0)
+                self.trades.append(TradeRecord(**t))
+
             self.balance_curve   = state.get("balance_curve", [])
             self.peak_balance    = state.get("peak_balance", 0.0)
             self.current_balance = state.get("current_balance", 0.0)
+
+            # Migrazione setup_stats: vecchie chiavi "regime_direction" → "trend_following|regime_direction"
             raw_setup = state.get("setup_stats", {})
-            self.setup_stats = {k: SetupStats(**v) for k, v in raw_setup.items()}
+            self.setup_stats = {}
+            for k, v in raw_setup.items():
+                if "|" not in k:
+                    # Chiave legacy senza prefisso strategia → assumiamo trend_following
+                    new_key = f"trend_following|{k}"
+                    v["setup_key"] = new_key
+                    logger.debug("Migrazione setup_stats: '%s' → '%s'", k, new_key)
+                    self.setup_stats[new_key] = SetupStats(**v)
+                else:
+                    self.setup_stats[k] = SetupStats(**v)
+
             lt = state.get("last_retune")
             self.last_retune_time = datetime.fromisoformat(lt) if lt else None
-            logger.info("Loaded performance state: %d trades", len(self.trades))
+
+            # Carica i retune time per-strategia
+            raw_retune = state.get("last_retune_per_strategy", {})
+            self._last_retune_per_strategy = {
+                k: datetime.fromisoformat(v) for k, v in raw_retune.items()
+            }
+            logger.info("Loaded performance state: %d trades (strategie: %s)",
+                        len(self.trades),
+                        list({t.strategy for t in self.trades}))
         except Exception as e:
             logger.error("Failed to load performance state: %s", e)

@@ -195,12 +195,13 @@ class ScoringEngine:
         ema_s   = close.ewm(span=self.ema_slow, adjust=False).mean().iloc[-1]
         price   = float(close.iloc[-1])
 
+        # ema_signal (21) is faster than ema_fast (50), so it sits nearer to price
         if direction == Direction.LONG:
-            # Perfect: price > ema_fast > ema_signal > ema_slow
-            aligned  = int(price > ema_f > ema_sig > ema_s)
+            # Perfect: price > ema_signal > ema_fast > ema_slow
+            aligned  = int(price > ema_sig > ema_f > ema_s)
             half_ok  = int(ema_f > ema_s)  # at minimum, fast > slow
         else:
-            aligned  = int(price < ema_f < ema_sig < ema_s)
+            aligned  = int(price < ema_sig < ema_f < ema_s)
             half_ok  = int(ema_f < ema_s)
 
         # EMA separation as strength indicator

@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="app-token" content="__APP_TOKEN__">
+<title>AdaptiveBot</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="topbar">
+  <strong class="brand">AdaptiveBot</strong>
+  <nav aria-label="Pagine">
+    <a href="#dashboard" data-page="dashboard">Dashboard</a>
+    <a href="#trade" data-page="trade">Trade</a>
+    <a href="#strategie" data-page="strategie">Strategie</a>
+    <a href="#backtest" data-page="backtest">Backtest</a>
+  </nav>
+  <span class="freeze" id="freeze-chip"></span>
+</header>
+
+<section class="statusbar" aria-label="Stato del bot" aria-live="polite">
+  <span class="state" id="st-bot"><i class="dot"></i><span>Caricamento</span></span>
+  <span class="stat"><small>MT5</small><b id="st-mt5">–</b></span>
+  <span class="stat"><small>Conto</small><b id="st-account">–</b></span>
+  <span class="stat"><small>Saldo</small><b id="st-balance">–</b></span>
+  <span class="stat"><small>Equity</small><b id="st-equity">–</b></span>
+  <span class="stat"><small>P&amp;L oggi</small><b id="st-today">–</b></span>
+  <span class="stat"><small>Nuove entrate</small><b id="st-block">–</b></span>
+  <span class="stat"><small>Ultimo battito</small><b id="st-beat">–</b></span>
+</section>
+
+<main>
+  <section class="page dashboard" id="page-dashboard">
+    <div class="panel chart-panel">
+      <div class="panel-head">
+        <div class="seg" id="chart-mode" role="group" aria-label="Tipo di grafico">
+          <button data-mode="price" class="on">Prezzo</button>
+          <button data-mode="equity">Equity</button>
+        </div>
+        <label class="inline">Simbolo <select id="chart-symbol"></select></label>
+        <label class="inline">Timeframe <select id="chart-timeframe"></select></label>
+        <span class="muted" id="chart-note"></span>
+      </div>
+      <div id="chart" class="chart"></div>
+    </div>
+
+    <div class="panel commands">
+      <h2>Comandi</h2>
+      <div class="cmd-row">
+        <button class="primary" id="btn-start">Avvia</button>
+        <button id="btn-stop">Ferma</button>
+        <button class="danger-outline" id="btn-kill">Kill switch</button>
+        <button id="btn-mt5">Apri MT5</button>
+      </div>
+      <p class="muted" id="cmd-note"></p>
+    </div>
+
+    <div class="panel logs">
+      <h2>Log principali</h2>
+      <ol id="log-list" class="log-list"></ol>
+    </div>
+
+    <div class="panel">
+      <h2>Strategie <small id="dash-strat-note" class="muted"></small></h2>
+      <div class="table-wrap"><table id="dash-strategies"></table></div>
+    </div>
+
+    <div class="panel">
+      <h2>Posizioni aperte</h2>
+      <div class="table-wrap"><table id="dash-positions"></table></div>
+      <h2 class="second">Ultimi trade chiusi</h2>
+      <div class="table-wrap"><table id="dash-recent"></table></div>
+    </div>
+  </section>
+
+  <section class="page" id="page-trade" hidden>
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Storico trade</h2>
+        <label class="inline">Dati <select id="tr-dataset"></select></label>
+        <label class="inline">Simbolo <select id="tr-symbol"></select></label>
+        <label class="inline">Strategia <select id="tr-strategy"></select></label>
+        <span class="muted" id="tr-count"></span>
+      </div>
+      <div class="table-wrap"><table id="tr-table"></table></div>
+      <div class="pager">
+        <button id="tr-prev">Precedenti</button>
+        <span class="muted" id="tr-page"></span>
+        <button id="tr-next">Successivi</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="page" id="page-strategie" hidden>
+    <div class="banner" id="st-lock"></div>
+    <div class="cards" id="st-cards"></div>
+    <div class="panel narrow">
+      <h2>Nuova strategia</h2>
+      <p class="muted">Crea il file di partenza in <code>strategy/</code>. Il bot lo ignora finché non lo registri a fine demo: i passaggi sono in <code>COME_AGGIUNGERE_STRATEGIA.md</code>.</p>
+      <form id="new-strategy" class="form-row">
+        <label>Nome <input id="new-name" placeholder="momentum_breakout" autocomplete="off" required></label>
+        <button type="submit">Crea file</button>
+      </form>
+      <p id="new-result" class="form-result" role="status"></p>
+    </div>
+  </section>
+
+  <section class="page" id="page-backtest" hidden>
+    <div class="bt-grid">
+      <div class="panel">
+        <h2>Nuovo backtest</h2>
+        <form id="bt-form" class="bt-form">
+          <label>Anni <input id="bt-years" type="number" min="1" max="10" value="3" required></label>
+          <label>Capitale <input id="bt-balance" type="number" min="1" step="0.01" placeholder="Saldo del conto"></label>
+          <label class="check"><input id="bt-wf" type="checkbox"> Walk-forward</label>
+          <label class="check"><input id="bt-mc" type="checkbox"> Monte Carlo</label>
+          <button type="submit" class="primary" id="bt-run">Avvia backtest</button>
+        </form>
+        <p class="muted">Usa la configurazione attuale, non invia ordini e non scrive nel database. Con il walk-forward richiede circa 30 minuti.</p>
+        <h2 class="second">Confronto con la demo</h2>
+        <p class="muted">Rigioca la demo dal primo avvio, solo nelle ore in cui il bot era acceso, e la confronta trade per trade con quella reale.</p>
+        <button id="bt-replay">Confronta con la demo</button>
+        <p id="bt-error" class="form-result" role="alert"></p>
+        <div id="bt-progress" hidden>
+          <h3 id="bt-state"></h3>
+          <pre id="bt-output"></pre>
+        </div>
+      </div>
+      <div class="panel">
+        <h2>Risultati salvati</h2>
+        <div class="table-wrap"><table id="bt-list"></table></div>
+      </div>
+    </div>
+    <div class="panel" id="bt-detail" hidden></div>
+  </section>
+</main>
+
+<dialog id="confirm">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text"></p>
+    <div class="dialog-actions">
+      <button value="no">Annulla</button>
+      <button value="yes" id="confirm-yes" class="primary"></button>
+    </div>
+  </form>
+</dialog>
+<div id="toast" class="toast" role="status" hidden></div>
+
+<script src="/lightweight-charts.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

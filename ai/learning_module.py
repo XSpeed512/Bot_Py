@@ -3,12 +3,13 @@ ai/learning_module.py
 ======================
 Trade journaling e performance analytics via SQLite.
 
-Versione unificata: mantiene tutte le funzioni standalone originali
-e aggiunge una classe LearningModule con i metodi usati da main.py.
-
-Il database è invariato — stesso schema, stessa posizione (ai/trades.db).
-I nuovi campi (confidence, regime, scores) vengono aggiunti come colonne
-opzionali per non rompere la compatibilità con trade già registrati.
+Versione multi-strategia:
+  - Aggiunta colonna `strategy` per identificare quale strategia ha generato il trade
+  - Migrazione safe: i trade esistenti ricevono strategy='trend_following' (strategia originale)
+  - Statistiche per-strategia via get_strategy_stats()
+  - Colonna `dataset`: demo | live | backtest | out_of_sample | demo_legacy.
+    demo_legacy sono i trade demo fatti con le versioni precedenti alla Fase 4
+  - Tutto il resto invariato per compatibilità
 """
 
 from __future__ import annotations
@@ -51,7 +52,6 @@ def initialize_database() -> None:
                 close_time  TEXT,
                 ticket      INTEGER,
                 notes       TEXT,
-                -- Nuovi campi adattivi (nullable per compatibilità)
                 confidence      REAL,
                 trade_quality   REAL,
                 risk_score      REAL,
@@ -62,17 +62,27 @@ def initialize_database() -> None:
                 structure_score REAL,
                 volatility_score REAL,
                 exit_reason     TEXT,
-                exit_price      REAL
+                exit_price      REAL,
+                strategy        TEXT DEFAULT 'trend_following',
+                source          TEXT NOT NULL DEFAULT 'trading',
+                backtest_run_id TEXT,
+                backtest_trade_id TEXT,
+                dataset         TEXT
             )
         """)
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_symbol ON trades(symbol)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_result ON trades(result)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_ticket ON trades(ticket)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_symbol   ON trades(symbol)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_result   ON trades(result)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ticket   ON trades(ticket)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_strategy ON trades(strategy)")
         conn.commit()
 
-        # Migrazione safe: aggiungi colonne nuove se db già esiste
         _migrate_add_columns(conn)
-
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_backtest_trade_id
+            ON trades(backtest_run_id, backtest_trade_id)
+            WHERE source = 'backtest'
+        """)
+        conn.commit()
         logger.info("Database inizializzato: %s", config.DB_PATH)
     except sqlite3.Error as exc:
         logger.error("Errore inizializzazione database: %s", exc)
@@ -94,16 +104,41 @@ def _migrate_add_columns(conn: sqlite3.Connection) -> None:
         ("volatility_score", "REAL"),
         ("exit_reason",      "TEXT"),
         ("exit_price",       "REAL"),
+        # NUOVO: colonna strategia
+        ("strategy",         "TEXT DEFAULT 'trend_following'"),
+        ("source",           "TEXT NOT NULL DEFAULT 'trading'"),
+        ("backtest_run_id",  "TEXT"),
+        ("backtest_trade_id","TEXT"),
+        ("risk_budget",      "REAL"),
+        ("risk_amount",      "REAL"),
+        ("signal_entry",     "REAL"),
+        ("requested_volume", "REAL"),
+        ("entry_spread",     "REAL"),
+        ("gross_pnl",        "REAL"),
+        ("commission",       "REAL"),
+        ("swap",             "REAL"),
+        ("fee",              "REAL"),
+        ("closed_volume",    "REAL"),
+        ("dataset",          "TEXT"),
     ]
     existing = {row[1] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
+    first_dataset_migration = "dataset" not in existing
     for col_name, col_type in new_cols:
-        if col_name not in existing:
+        bare_name = col_name  # nome senza DEFAULT
+        if bare_name not in existing:
             try:
                 conn.execute(f"ALTER TABLE trades ADD COLUMN {col_name} {col_type}")
                 conn.commit()
                 logger.debug("Colonna aggiunta al DB: %s", col_name)
             except sqlite3.Error:
-                pass  # Già esiste in un'altra migrazione concorrente
+                pass
+
+    if first_dataset_migration:
+        conn.execute("UPDATE trades SET dataset = 'backtest' WHERE source = 'backtest'")
+        conn.execute("UPDATE trades SET dataset = 'demo_legacy' WHERE source = 'trading'")
+    for wrong, right in config.STRATEGY_ALIASES.items():
+        conn.execute("UPDATE trades SET strategy = ? WHERE strategy = ?", (right, wrong))
+    conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +154,7 @@ def save_trade(
     lot_size: float,
     ticket: Optional[int] = None,
     notes: str = "",
+    strategy: str = "trend_following",
 ) -> Optional[int]:
     conn = _get_connection()
     try:
@@ -126,21 +162,18 @@ def save_trade(
             """
             INSERT INTO trades
                 (symbol, direction, entry, stop_loss, take_profit,
-                 lot_size, result, open_time, ticket, notes)
-            VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?)
+                 lot_size, result, open_time, ticket, notes, strategy)
+            VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?)
             """,
             (
                 symbol, direction, entry, stop_loss, take_profit,
                 lot_size,
                 datetime.utcnow().isoformat(timespec="seconds"),
-                ticket, notes,
+                ticket, notes, strategy,
             ),
         )
         conn.commit()
-        row_id = cursor.lastrowid
-        logger.info("Trade salvato nel DB | id=%s symbol=%s dir=%s entry=%.5f",
-                    row_id, symbol, direction, entry)
-        return row_id
+        return cursor.lastrowid
     except sqlite3.Error as exc:
         logger.error("save_trade DB error: %s", exc)
         return None
@@ -178,11 +211,7 @@ def update_trade_result(
             ),
         )
         conn.commit()
-        updated = cursor.rowcount > 0
-        if updated:
-            logger.info("Trade aggiornato | ticket=%s result=%s pnl=%.2f R=%.2f",
-                        ticket, result, pnl, risk_reward)
-        return updated
+        return cursor.rowcount > 0
     except sqlite3.Error as exc:
         logger.error("update_trade_result DB error: %s", exc)
         return False
@@ -193,7 +222,9 @@ def update_trade_result(
 def load_trades(
     symbol: Optional[str] = None,
     result: Optional[str] = None,
+    strategy: Optional[str] = None,
     limit: int = 500,
+    dataset: Optional[str] = None,
 ) -> list[dict]:
     query  = "SELECT * FROM trades WHERE 1=1"
     params: list = []
@@ -203,6 +234,12 @@ def load_trades(
     if result:
         query += " AND result = ?"
         params.append(result)
+    if strategy:
+        query += " AND strategy = ?"
+        params.append(strategy)
+    if dataset:
+        query += " AND dataset = ?"
+        params.append(dataset)
     query += " ORDER BY id DESC LIMIT ?"
     params.append(limit)
 
@@ -218,11 +255,21 @@ def load_trades(
         conn.close()
 
 
-def get_performance_stats() -> dict:
+def get_performance_stats(strategy: Optional[str] = None, dataset: Optional[str] = None) -> dict:
+    """Statistiche globali o per singola strategia. Senza dataset mescola tutte le origini."""
     conn = _get_connection()
     try:
         conn.row_factory = sqlite3.Row
-        row = conn.execute("""
+        where = "WHERE result != 'OPEN'"
+        params = []
+        if strategy:
+            where += " AND strategy = ?"
+            params.append(strategy)
+        if dataset:
+            where += " AND dataset = ?"
+            params.append(dataset)
+
+        row = conn.execute(f"""
             SELECT
                 COUNT(*)                                          AS total_trades,
                 SUM(CASE WHEN result = 'WIN'       THEN 1 ELSE 0 END) AS wins,
@@ -230,9 +277,8 @@ def get_performance_stats() -> dict:
                 SUM(CASE WHEN result = 'BREAKEVEN' THEN 1 ELSE 0 END) AS breakevens,
                 AVG(CASE WHEN result != 'OPEN' THEN risk_reward END)   AS avg_rr,
                 SUM(COALESCE(pnl, 0))                                  AS total_pnl
-            FROM trades
-            WHERE result != 'OPEN'
-        """).fetchone()
+            FROM trades {where}
+        """, params).fetchone()
 
         total = row["total_trades"] or 0
         wins  = row["wins"]         or 0
@@ -252,20 +298,34 @@ def get_performance_stats() -> dict:
         conn.close()
 
 
+def get_all_strategy_stats(dataset: Optional[str] = None) -> dict[str, dict]:
+    """Restituisce statistiche separate per ogni strategia presente nel DB."""
+    conn = _get_connection()
+    try:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT DISTINCT strategy FROM trades WHERE strategy IS NOT NULL"
+        ).fetchall()
+        strategies = [r["strategy"] for r in rows]
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+
+    return {s: get_performance_stats(strategy=s, dataset=dataset) for s in strategies}
+
+
 # ---------------------------------------------------------------------------
-# Classe LearningModule — usata da main.py
+# Classe LearningModule
 # ---------------------------------------------------------------------------
 
 class LearningModule:
-    """
-    Wrapper a oggetto per le funzioni standalone.
-    Aggiunge record_trade_open() e get_last_trade() usati dal nuovo main.py.
-    """
 
-    def __init__(self):
+    def __init__(self, dataset: str = "unknown"):
+        self.dataset = dataset
         initialize_database()
 
-    # ── Metodi originali wrappati ──────────────────────────────────
+    # ── API originale ──────────────────────────────────────────────
 
     def save_trade(self, *args, **kwargs):
         return save_trade(*args, **kwargs)
@@ -276,10 +336,13 @@ class LearningModule:
     def load_trades(self, *args, **kwargs):
         return load_trades(*args, **kwargs)
 
-    def get_performance_stats(self) -> dict:
-        return get_performance_stats()
+    def get_performance_stats(self, strategy: Optional[str] = None, dataset: Optional[str] = None) -> dict:
+        return get_performance_stats(strategy=strategy, dataset=dataset)
 
-    # ── Nuovi metodi per il sistema adattivo ──────────────────────
+    def get_all_strategy_stats(self, dataset: Optional[str] = None) -> dict[str, dict]:
+        return get_all_strategy_stats(dataset)
+
+    # ── Metodi per il sistema adattivo ────────────────────────────
 
     def record_trade_open(
         self,
@@ -299,11 +362,21 @@ class LearningModule:
         volume_score: float = 0.0,
         structure_score: float = 0.0,
         volatility_score: float = 0.0,
+        strategy: str = "trend_following",   # NUOVO
+        risk_budget: Optional[float] = None,
+        risk_amount: Optional[float] = None,
+        signal_entry: Optional[float] = None,
+        requested_volume: Optional[float] = None,
+        entry_spread: Optional[float] = None,
+        open_time: Optional[str] = None,
+        notes: Optional[str] = None,
     ) -> Optional[int]:
         """
-        Registra l'apertura di un trade con tutti i dati del sistema di scoring.
-        Salva confidence, trade_quality, risk_score e i 5 score componenti.
+        Registra apertura trade con tutti i dati di scoring e il nome strategia.
+        entry_price e volume sono quelli eseguiti; signal_entry e requested_volume
+        quelli del segnale. stop_loss resta lo SL iniziale per tutta la vita del trade.
         """
+        strategy = config.canonical_strategy_name(strategy)
         conn = _get_connection()
         try:
             cursor = conn.execute(
@@ -312,18 +385,27 @@ class LearningModule:
                     (symbol, direction, entry, stop_loss, take_profit, lot_size,
                      result, open_time, ticket, confidence, trade_quality,
                      risk_score, regime, trend_score, momentum_score,
-                     volume_score, structure_score, volatility_score)
-                VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     volume_score, structure_score, volatility_score, strategy,
+                     risk_budget, risk_amount, signal_entry, requested_volume,
+                     entry_spread, notes, dataset)
+                VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     symbol, direction.upper(), entry_price, sl, tp, volume,
-                    datetime.utcnow().isoformat(timespec="seconds"),
+                    open_time or datetime.utcnow().isoformat(timespec="seconds"),
                     ticket, confidence, trade_quality, risk_score, regime,
                     trend_score, momentum_score, volume_score,
-                    structure_score, volatility_score,
+                    structure_score, volatility_score, strategy,
+                    risk_budget, risk_amount, signal_entry, requested_volume,
+                    entry_spread, notes, self.dataset,
                 ),
             )
             conn.commit()
+            logger.info(
+                "Trade aperto nel DB | %s %s [%s] conf=%.1f ticket=%s",
+                symbol, direction.upper(), strategy, confidence, ticket
+            )
             return cursor.lastrowid
         except sqlite3.Error as exc:
             logger.error("record_trade_open DB error: %s", exc)
@@ -331,46 +413,76 @@ class LearningModule:
         finally:
             conn.close()
 
-    def get_last_trade(self, symbol: str) -> Optional[dict]:
-        """
-        Recupera l'ultimo trade chiuso per un simbolo.
-        Usato da main.py per recuperare exit_price e exit_reason
-        dopo che MT5 ha chiuso la posizione.
-        """
+    def record_backtest_trades(self, run_id: str, trades: list[dict], dataset: str = "backtest") -> int:
+        """Salva trade simulati nella tabella trades, distinguendoli per origine."""
+        if not trades:
+            return 0
+
+        rows = [
+            (
+                trade["symbol"],
+                trade["direction"].upper(),
+                trade["entry_price"],
+                trade["stop_loss"],
+                trade["take_profit"],
+                trade["volume"],
+                trade["result"],
+                trade["pnl"],
+                trade["r_multiple"],
+                trade["open_time"],
+                trade["close_time"],
+                f"Backtest storico run {run_id}",
+                trade["confidence"],
+                trade["trade_quality"],
+                trade["risk_score"],
+                trade["regime"],
+                trade["trend_score"],
+                trade["momentum_score"],
+                trade["volume_score"],
+                trade["structure_score"],
+                trade["volatility_score"],
+                trade["exit_reason"],
+                trade["exit_price"],
+                trade["strategy"],
+                run_id,
+                trade["trade_id"],
+                dataset,
+            )
+            for trade in trades
+        ]
+
         conn = _get_connection()
         try:
-            conn.row_factory = sqlite3.Row
-            row = conn.execute(
+            cursor = conn.executemany(
                 """
-                SELECT * FROM trades
-                WHERE symbol = ? AND result != 'OPEN'
-                ORDER BY id DESC
-                LIMIT 1
+                INSERT OR IGNORE INTO trades
+                    (symbol, direction, entry, stop_loss, take_profit, lot_size,
+                     result, pnl, risk_reward, open_time, close_time, ticket, notes,
+                     confidence, trade_quality, risk_score, regime, trend_score,
+                     momentum_score, volume_score, structure_score, volatility_score,
+                     exit_reason, exit_price, strategy, source, backtest_run_id,
+                     backtest_trade_id, dataset)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, 'backtest', ?, ?, ?)
                 """,
-                (symbol,),
-            ).fetchone()
-            if row is None:
-                return None
-            d = dict(row)
-            # Normalizza i campi attesi da main.py
-            # exit_price viene ora letta dalla colonna dedicata del DB
-            if not d.get("exit_price"):
-                d["exit_price"] = d.get("entry", 0.0)
-            d.setdefault("exit_reason", d.get("exit_reason", "unknown"))
-            d.setdefault("duration_bars", 0)
-            return d
+                rows,
+            )
+            conn.commit()
+            inserted = cursor.rowcount
+            logger.info(
+                "Trade backtest salvati nel DB | run=%s | inseriti=%d/%d",
+                run_id, inserted, len(rows),
+            )
+            return inserted
         except sqlite3.Error as exc:
-            logger.error("get_last_trade DB error: %s", exc)
-            return None
+            conn.rollback()
+            logger.error("record_backtest_trades DB error: %s", exc)
+            raise
         finally:
             conn.close()
 
-
     def get_open_trade_by_symbol(self, symbol: str) -> Optional[dict]:
-        """
-        Recupera l'ultimo trade OPEN per un simbolo specifico.
-        Usato da _record_closed_trades in main.py per trovare il ticket.
-        """
+        """Recupera l'ultimo trade OPEN per un simbolo (qualsiasi strategia)."""
         conn = _get_connection()
         try:
             conn.row_factory = sqlite3.Row
@@ -378,8 +490,7 @@ class LearningModule:
                 """
                 SELECT * FROM trades
                 WHERE symbol = ? AND result = 'OPEN'
-                ORDER BY id DESC
-                LIMIT 1
+                ORDER BY id DESC LIMIT 1
                 """,
                 (symbol,),
             ).fetchone()
@@ -390,31 +501,90 @@ class LearningModule:
         finally:
             conn.close()
 
-    def get_open_trades(self) -> list[dict]:
-        """
-        Recupera tutti i trade ancora segnati come OPEN nel database.
-        Usato per la riconciliazione all'avvio.
+    def get_open_trade_by_ticket(self, ticket: int) -> Optional[dict]:
+        """Recupera un trade OPEN per ticket specifico."""
+        conn = _get_connection()
+        try:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT * FROM trades WHERE ticket = ? AND result = 'OPEN'",
+                (ticket,),
+            ).fetchone()
+            return dict(row) if row else None
+        except sqlite3.Error as exc:
+            logger.error("get_open_trade_by_ticket DB error: %s", exc)
+            return None
+        finally:
+            conn.close()
 
-        Returns
-        -------
-        list of dict
-            Liste di trade con chiavi: id, symbol, ticket, direction, entry,
-            stop_loss, take_profit, lot_size, open_time, confidence, regime
-        """
+    def has_trade(self, ticket: int) -> bool:
+        """True se il ticket è nel DB. In caso di errore True: meglio non duplicare."""
+        conn = _get_connection()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM trades WHERE ticket = ? LIMIT 1", (ticket,)
+            ).fetchone()
+            return row is not None
+        except sqlite3.Error as exc:
+            logger.error("has_trade DB error: %s", exc)
+            return True
+        finally:
+            conn.close()
+
+    def update_partial_close(self, ticket: int, closed_volume: float) -> bool:
+        """Registra il volume già chiuso di una posizione ancora aperta."""
+        conn = _get_connection()
+        try:
+            cursor = conn.execute(
+                "UPDATE trades SET closed_volume = ? WHERE ticket = ? AND result = 'OPEN'",
+                (closed_volume, ticket),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+        except sqlite3.Error as exc:
+            logger.error("update_partial_close DB error: %s", exc)
+            return False
+        finally:
+            conn.close()
+
+    def get_open_trades(self) -> list[dict]:
+        """Tutti i trade OPEN — usato dalla riconciliazione all'avvio."""
         conn = _get_connection()
         try:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                """
-                SELECT * FROM trades
-                WHERE result = 'OPEN'
-                ORDER BY open_time ASC
-                """
+                "SELECT * FROM trades WHERE result = 'OPEN' ORDER BY open_time ASC"
             ).fetchall()
             return [dict(row) for row in rows]
         except sqlite3.Error as exc:
             logger.error("get_open_trades DB error: %s", exc)
             return []
+        finally:
+            conn.close()
+
+    def get_last_trade(self, symbol: str) -> Optional[dict]:
+        conn = _get_connection()
+        try:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                """
+                SELECT * FROM trades
+                WHERE symbol = ? AND result != 'OPEN'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (symbol,),
+            ).fetchone()
+            if row is None:
+                return None
+            d = dict(row)
+            if not d.get("exit_price"):
+                d["exit_price"] = d.get("entry", 0.0)
+            d.setdefault("exit_reason", "unknown")
+            d.setdefault("duration_bars", 0)
+            return d
+        except sqlite3.Error as exc:
+            logger.error("get_last_trade DB error: %s", exc)
+            return None
         finally:
             conn.close()
 
@@ -425,86 +595,73 @@ class LearningModule:
         close_time: str,
         exit_reason: str = "closed_at_market",
         pnl: float = 0.0,
+        gross_pnl: Optional[float] = None,
+        commission: Optional[float] = None,
+        swap: Optional[float] = None,
+        fee: Optional[float] = None,
+        closed_volume: Optional[float] = None,
+        r_multiple: Optional[float] = None,
+        entry_price: Optional[float] = None,
+        lot_size: Optional[float] = None,
     ) -> bool:
         """
-        Aggiorna un trade nel database dopo che è stato chiuso su MT5.
-        Calcola il result (WIN/LOSS) basato sul PnL.
-
-        Parameters
-        ----------
-        ticket : int
-            Position ticket di MT5
-        exit_price : float
-            Prezzo di chiusura
-        close_time : str
-            Timestamp della chiusura (ISO format)
-        exit_reason : str
-            Motivo della chiusura (e.g. 'take_profit', 'stop_loss', 'trailing_stop')
-        pnl : float
-            Profitto/perdita in valuta
-
-        Returns
-        -------
-        bool
-            True se l'update è andato a buon fine
+        Chiude la riga del trade. pnl è il risultato netto e risk_reward
+        l'R-multiple netto, la stessa metrica salvata dal backtest.
         """
         conn = _get_connection()
         try:
-            # Determina il result basato sul PnL
             result = "WIN" if pnl > 0 else ("LOSS" if pnl < 0 else "BREAKEVEN")
-            
-            # Recupera il trade per calcolare R/R
+
             row = conn.execute(
-                """
-                SELECT entry, stop_loss, direction, lot_size FROM trades
-                WHERE ticket = ? AND result = 'OPEN'
-                """,
+                "SELECT entry, lot_size FROM trades WHERE ticket = ? AND result = 'OPEN'",
                 (ticket,),
             ).fetchone()
-            
+
             if row is None:
                 logger.warning("update_closed_trade: ticket %s non trovato nel DB", ticket)
                 return False
-            
-            entry, sl, direction, lot_size = row
-            
-            # Calcola il risk/reward
-            sl_dist = abs(entry - sl)
-            if sl_dist > 0:
-                if direction.upper() == "BUY":
-                    profit_dist = exit_price - entry
-                else:
-                    profit_dist = entry - exit_price
-                risk_reward = profit_dist / sl_dist if sl_dist > 0 else 0.0
-            else:
-                risk_reward = 0.0
-            
-            # Aggiorna il trade
+
+            current_entry, current_lot_size = row
+            risk_reward = r_multiple if r_multiple is not None else 0.0
+
             cursor = conn.execute(
                 """
                 UPDATE trades
-                SET result      = ?,
-                    pnl         = ?,
-                    risk_reward = ?,
-                    close_time  = ?,
-                    exit_reason = ?,
-                    exit_price  = ?
+                SET result        = ?,
+                    pnl           = ?,
+                    risk_reward   = ?,
+                    close_time    = ?,
+                    exit_reason   = ?,
+                    exit_price    = ?,
+                    gross_pnl     = ?,
+                    commission    = ?,
+                    swap          = ?,
+                    fee           = ?,
+                    closed_volume = ?,
+                    entry         = ?,
+                    lot_size      = ?
                 WHERE ticket = ? AND result = 'OPEN'
                 """,
-                (result, pnl, risk_reward, close_time, exit_reason, exit_price, ticket),
+                (
+                    result, pnl, risk_reward, close_time, exit_reason, exit_price,
+                    gross_pnl, commission, swap, fee, closed_volume,
+                    entry_price if entry_price is not None else current_entry,
+                    lot_size if lot_size is not None else current_lot_size,
+                    ticket,
+                ),
             )
             conn.commit()
-            
+
             if cursor.rowcount > 0:
                 logger.info(
-                    "Trade riconciliato | ticket=%s result=%s pnl=%.2f R/R=%.2f",
+                    "Trade chiuso nel DB | ticket=%s result=%s pnl=%.2f R/R=%.2f",
                     ticket, result, pnl, risk_reward
                 )
                 return True
             else:
                 logger.warning("update_closed_trade: nessun trade aggiornato per ticket %s", ticket)
                 return False
-                
+
         except sqlite3.Error as exc:
             logger.error("update_closed_trade DB error: %s", exc)
             return False

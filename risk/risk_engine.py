@@ -40,27 +40,44 @@ class RiskParameters:
     stop_loss: float
     take_profit: float
     position_size: float        # In units/contracts
-    risk_amount: float          # USD at risk
+    risk_amount: float          # Theoretical risk, account currency (see risk_budget)
     r_r_ratio: float            # Actual R:R achieved
     atr: float
     trailing_stop_distance: float  # ATR-based trail
     approved: bool
     rejection_reason: Optional[str] = None
+    risk_budget: float = 0.0    # Max loss authorised for this trade, account currency
 
 
 @dataclass
 class AccountState:
     """Tracks account state for risk-of-ruin protection."""
     balance: float
-    peak_balance: float
-    daily_start_balance: float
+    peak_equity: float
+    daily_start_equity: float
     daily_date: date
+    equity: Optional[float] = None    # None = unknown, balance is used instead
+    weekly_start_equity: float = 0.0
+    week_id: str = ""
+    daily_limit_hit: bool = False     # Latched until the next UTC day
+    weekly_limit_hit: bool = False    # Latched until the next ISO week
+    halt_reason: Optional[str] = None # Latched until a manual reset
+    login: Optional[int] = None
     consecutive_losses: int = 0
     consecutive_wins: int = 0
     total_trades: int = 0
     is_paused: bool = False
     pause_until: Optional[datetime] = None
     trade_history: list = field(default_factory=list)
+
+    @property
+    def current_equity(self) -> float:
+        return self.balance if self.equity is None else self.equity
+
+    @property
+    def risk_capital(self) -> float:
+        """Capital used for sizing: floating losses reduce it, floating profits don't."""
+        return min(self.balance, self.current_equity)
 
 
 class RiskEngine:
@@ -70,6 +87,7 @@ class RiskEngine:
         self.max_risk_pct    = r["max_risk_per_trade_pct"] / 100.0
         self.atr_sl_mult     = r["atr_sl_multiplier"]
         self.atr_tp_mult     = r["atr_tp_multiplier"]
+        self.sl_use_swing    = r.get("sl_use_swing", True)
         self.kelly_fraction  = r["kelly_fraction"]
         self.trail_active_r  = r["trailing_stop"]["activation_r_multiple"]
         self.trail_atr_mult  = r["trailing_stop"]["trail_atr_multiplier"]
@@ -97,6 +115,7 @@ class RiskEngine:
         account: AccountState,
         current_atr_ratio: float,
         open_positions: int = 0,
+        target_price: Optional[float] = None,
     ) -> RiskParameters:
         """
         Compute all risk parameters for a new trade.
@@ -109,6 +128,8 @@ class RiskEngine:
         account          : Current account state
         current_atr_ratio: ATR ratio from regime detector
         open_positions   : Number of currently open positions
+        target_price     : Take profit set by the strategy, instead of the ATR multiple.
+                           R/R is measured on this level.
         """
         # ── Ruin protection checks ─────────────────────────────
         approved, reason = self._ruin_protection_check(account, current_atr_ratio, open_positions)
@@ -137,15 +158,26 @@ class RiskEngine:
             sl = entry - sl_mult * atr
             tp = entry + tp_mult * atr
             # Structure refinement: don't place SL above a recent swing low
-            swing_low = self._recent_swing_low(df)
+            swing_low = self._recent_swing_low(df) if self.sl_use_swing else None
             if swing_low and swing_low < entry:
                 sl = min(sl, swing_low - 0.1 * atr)  # 0.1 ATR buffer below swing
         else:
             sl = entry + sl_mult * atr
             tp = entry - tp_mult * atr
-            swing_high = self._recent_swing_high(df)
+            swing_high = self._recent_swing_high(df) if self.sl_use_swing else None
             if swing_high and swing_high > entry:
                 sl = max(sl, swing_high + 0.1 * atr)
+
+        if target_price is not None:
+            tp = target_price
+            if (tp <= entry) if direction == Direction.LONG else (tp >= entry):
+                return RiskParameters(
+                    direction=direction,
+                    entry_price=entry, stop_loss=sl, take_profit=tp,
+                    position_size=0.0, risk_amount=0.0, r_r_ratio=0.0,
+                    atr=atr, trailing_stop_distance=0.0,
+                    approved=False, rejection_reason="target_not_beyond_entry"
+                )
 
         # ── Risk/Reward ratio ──────────────────────────────────
         sl_distance = abs(entry - sl)
@@ -163,9 +195,11 @@ class RiskEngine:
             )
 
         # ── Position sizing ────────────────────────────────────
-        position_size = self._position_size(
-            account.balance, sl_distance, entry, confidence
-        )
+        risk_budget = self._risk_budget(account.risk_capital, confidence)
+
+        # Theoretical units only: the real volume is derived by RiskManager
+        # from the monetary loss MT5 computes between entry and stop.
+        position_size = risk_budget / sl_distance if sl_distance > 0 and entry > 0 else 0.0
 
         risk_amount = position_size * sl_distance
 
@@ -188,6 +222,7 @@ class RiskEngine:
             atr=round(atr, 6),
             trailing_stop_distance=round(trail_distance, 6),
             approved=True,
+            risk_budget=risk_budget,
         )
 
     def update_trailing_stop(
@@ -238,6 +273,7 @@ class RiskEngine:
             else:
                 account.is_paused = False  # Pause expired
                 account.pause_until = None
+                account.consecutive_losses = 0  # Otherwise the pause re-arms forever
                 logger.info("Pause expired, resuming trading")
 
         # Max open positions
@@ -245,10 +281,10 @@ class RiskEngine:
             return False, f"max_positions_reached_{open_positions}"
 
         # Daily loss limit
-        if account.daily_start_balance <= 0:
-            logger.warning("daily_start_balance invalid (%.2f); skipping daily loss check.", account.daily_start_balance)
+        if account.daily_start_equity <= 0:
+            return False, "daily_reference_unavailable"
         else:
-            daily_loss_pct = (account.daily_start_balance - account.balance) / account.daily_start_balance
+            daily_loss_pct = (account.daily_start_equity - account.current_equity) / account.daily_start_equity
             if daily_loss_pct >= self.max_daily_loss_pct:
                 return False, f"daily_loss_limit_{daily_loss_pct:.2%}"
 
@@ -266,8 +302,8 @@ class RiskEngine:
             return False, f"vol_kill_switch_atr_ratio_{atr_ratio:.2f}"
 
         # Drawdown kill-switch
-        if account.peak_balance > 0:
-            drawdown = (account.peak_balance - account.balance) / account.peak_balance
+        if account.peak_equity > 0:
+            drawdown = (account.peak_equity - account.current_equity) / account.peak_equity
             if drawdown >= self.drawdown_kill_pct:
                 logger.critical("DRAWDOWN KILL SWITCH: %.2f%% drawdown. HALTING.", drawdown * 100)
                 return False, f"drawdown_kill_{drawdown:.2%}"
@@ -276,35 +312,17 @@ class RiskEngine:
 
     # ─── Position Sizing ──────────────────────────────────────────
 
-    def _position_size(
-        self,
-        balance: float,
-        sl_distance: float,
-        entry_price: float,
-        confidence: float,
-    ) -> float:
+    def _risk_budget(self, capital: float, confidence: float) -> float:
         """
-        Volatility-adjusted Kelly fraction position sizing.
+        Maximum loss authorised for one trade, in account currency.
 
-        Base: risk_amount = balance × max_risk_pct
-        Confidence scaling: higher confidence → scale up (within Kelly limit)
-        Kelly is further scaled by self.kelly_fraction to avoid full Kelly ruin risk.
-
-        Units = risk_amount / sl_distance_per_unit
+        capital x max_risk_pct x confidence scale x Kelly fraction.
+        Confidence scale: 0.6x at min confidence, 1.0x at 100.
         """
-        # Confidence scaling: 0.6× at min confidence, 1.0× at 100
         min_conf = 55.0  # Approximately the minimum threshold
         conf_scale = 0.6 + 0.4 * max(0.0, (confidence - min_conf) / (100.0 - min_conf))
         conf_scale = min(1.0, conf_scale)
-
-        risk_amount = balance * self.max_risk_pct * conf_scale * self.kelly_fraction
-
-        if sl_distance <= 0 or entry_price <= 0:
-            return 0.0
-
-        # Position size in base units
-        size = risk_amount / sl_distance
-        return max(0.0, size)
+        return max(0.0, capital * self.max_risk_pct * conf_scale * self.kelly_fraction)
 
     # ─── Adaptive Multipliers ─────────────────────────────────────
 

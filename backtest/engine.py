@@ -1,394 +1,451 @@
 """
 backtest/engine.py
 ==================
-Backtesting Framework
+Validazione dei risultati del simulatore: metriche, walk-forward e Monte Carlo.
 
-Implements:
-  1. Walk-Forward Validation  — split data into N folds, train on IS, test on OOS
-  2. Monte Carlo Simulation   — randomise trade sequence to estimate robustness
-  3. Out-of-sample protection — always holds back a final OOS block untouched
+Walk-forward:
+  - le finestre IS scorrono e le OOS sono contigue, così formano un'unica curva;
+  - i parametri si scelgono solo su IS, e la variante scelta gira una volta su OOS;
+  - gli indicatori si riscaldano sui dati precedenti alla finestra, che non vengono
+    negoziati e quindi non contano nei risultati;
+  - il balance prosegue da una OOS all'altra, mentre i limiti di rischio ripartono:
+    un blocco manuale in una finestra non deve azzerare tutte le successive;
+  - le posizioni aperte a fine finestra si chiudono al mercato;
+  - la parte finale dei dati (holdout) non entra in nessuna scelta e gira una sola volta.
 
-Anti-overfitting principles:
-  - Parameters are ONLY optimised on in-sample data
-  - OOS results are the true performance estimate
-  - If IS >> OOS performance, flag as potentially overfit
-  - Use conservative commission and slippage estimates
-
-Usage:
-  engine = BacktestEngine(cfg, strategy_fn)
-  results = engine.walk_forward(df_htf, df_ltf)
-  mc_stats = engine.monte_carlo(results.trades)
+Monte Carlo:
+  - ricampiona i trade conservando R-multiple e % di capitale rischiata di ciascuno;
+  - ogni trade rischia quella % del balance del momento, non di quello iniziale;
+  - rovina significa balance sotto una soglia del capitale iniziale: col rischio
+    proporzionale il balance non arriva mai esattamente a zero. Il superamento del
+    drawdown di kill switch è riportato a parte.
 """
 
 from __future__ import annotations
+
 from dataclasses import dataclass, field
-from typing import Callable, Optional
-import pandas as pd
-import numpy as np
-import logging
-import random
+from datetime import datetime
+from itertools import product
+import copy
 import math
+import random
+from typing import Callable, Optional
 
-logger = logging.getLogger(__name__)
+import config
+
+_DAYS_PER_YEAR = 365.25
+_TRADING_DAYS_PER_YEAR = 252
 
 
-@dataclass
-class BacktestTrade:
-    entry_bar: int
-    exit_bar: int
-    direction: str
-    entry_price: float
-    exit_price: float
-    stop_loss: float
-    take_profit: float
-    position_size: float
-    pnl: float
-    pnl_pct: float
-    r_multiple: float
-    was_winner: bool
-    exit_reason: str
-    commission: float
-    slippage: float
+# ─── Metriche ─────────────────────────────────────────────────────────────────
+
+def compute_metrics(trades: list, equity_curve: list, initial_balance: float) -> dict:
+    """
+    Metriche di una simulazione. Il drawdown parte dal capitale iniziale, così
+    contano anche le perdite prima del primo massimo.
+    """
+    if initial_balance <= 0:
+        raise ValueError("initial_balance deve essere maggiore di zero")
+
+    wins  = [t.pnl for t in trades if t.pnl > 0]
+    losses = [t.pnl for t in trades if t.pnl < 0]
+    gross_profit = sum(wins)
+    gross_loss   = abs(sum(losses))
+    net          = sum(t.pnl for t in trades)
+    rs           = [t.r_multiple for t in trades]
+
+    if gross_loss > 0:
+        profit_factor = gross_profit / gross_loss
+    else:
+        profit_factor = math.inf if gross_profit > 0 else 0.0
+
+    final_balance = initial_balance + net
+    max_dd = _max_drawdown(equity_curve, initial_balance)
+    years  = _years(equity_curve)
+    cagr   = _cagr(initial_balance, final_balance, years)
+
+    return {
+        "trades":        len(trades),
+        "win_rate":      len(wins) / len(trades) if trades else 0.0,
+        "net_pnl":       round(net, 2),
+        "gross_pnl":     round(sum(t.gross_pnl for t in trades), 2),
+        "swap":          round(sum(t.swap for t in trades), 2),
+        "commission":    round(sum(t.commission for t in trades), 2),
+        "spread_cost":   round(sum(t.spread_cost for t in trades), 2),
+        "slippage_cost": round(sum(t.slippage_cost for t in trades), 2),
+        "profit_factor": profit_factor,
+        "expectancy_r":  sum(rs) / len(rs) if rs else 0.0,
+        "sqn":           _sqn(rs),
+        "return_pct":    net / initial_balance * 100,
+        "cagr_pct":      cagr * 100,
+        "max_drawdown_pct": max_dd * 100,
+        "calmar":        cagr / max_dd if max_dd > 0 else 0.0,
+        "sharpe":        _daily_sharpe(equity_curve, initial_balance),
+        "final_balance": round(final_balance, 2),
+    }
+
+
+def _sqn(rs: list[float]) -> float:
+    """System Quality Number: media degli R su deviazione standard, per la radice dei trade."""
+    if len(rs) < 2:
+        return 0.0
+    mean = sum(rs) / len(rs)
+    std  = math.sqrt(sum((r - mean) ** 2 for r in rs) / (len(rs) - 1))
+    return mean / std * math.sqrt(len(rs)) if std > 0 else 0.0
+
+
+def _max_drawdown(equity_curve: list, initial_balance: float) -> float:
+    peak = initial_balance
+    worst = 0.0
+    for point in equity_curve:
+        low = min(point.equity_low, point.equity)
+        if peak > 0:
+            worst = max(worst, (peak - low) / peak)
+        peak = max(peak, point.equity)
+    return worst
+
+
+def _years(equity_curve: list) -> float:
+    if len(equity_curve) < 2:
+        return 0.0
+    return (equity_curve[-1].time - equity_curve[0].time).total_seconds() / 86400 / _DAYS_PER_YEAR
+
+
+def _cagr(initial: float, final: float, years: float) -> float:
+    if years <= 0 or final <= 0:
+        return 0.0
+    return (final / initial) ** (1 / years) - 1
+
+
+def _daily_sharpe(equity_curve: list, initial_balance: float) -> float:
+    closes: dict = {}
+    for point in equity_curve:
+        closes[point.time.date()] = point.equity
+    if len(closes) < 2:
+        return 0.0
+
+    previous = initial_balance
+    returns = []
+    for equity in closes.values():
+        if previous > 0:
+            returns.append(equity / previous - 1)
+        previous = equity
+
+    mean = sum(returns) / len(returns)
+    std  = math.sqrt(sum((r - mean) ** 2 for r in returns) / len(returns))
+    return mean / std * math.sqrt(_TRADING_DAYS_PER_YEAR) if std > 0 else 0.0
+
+
+# ─── Walk-forward ─────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Window:
+    fold:      int
+    is_start:  int
+    is_end:    int
+    oos_start: int
+    oos_end:   int
 
 
 @dataclass
 class FoldResult:
-    fold_id: int
-    is_start: int
-    is_end: int
-    oos_start: int
-    oos_end: int
-    is_trades: list[BacktestTrade]
-    oos_trades: list[BacktestTrade]
-    is_win_rate: float
-    oos_win_rate: float
-    is_expectancy: float
-    oos_expectancy: float
-    is_profit_factor: float
-    oos_profit_factor: float
-    overfitting_score: float   # 0 = no overfit, 1 = severe overfit
+    window:      Window
+    params:      dict
+    is_metrics:  dict
+    oos_metrics: dict
+    overfit_score: float
 
 
 @dataclass
-class BacktestResult:
-    fold_results: list[FoldResult]
-    all_oos_trades: list[BacktestTrade]
-    total_win_rate: float
-    total_expectancy: float
-    total_profit_factor: float
-    max_drawdown: float
-    sharpe_ratio: float
-    calmar_ratio: float
-    total_return_pct: float
-    overfitting_risk: str      # low | medium | high
-    summary: str
+class WalkForwardResult:
+    folds:           list[FoldResult]
+    oos_trades:      list
+    oos_equity:      list
+    oos_metrics:     dict
+    holdout_params:  dict
+    holdout_metrics: dict
+    holdout_trades:  list
+    overfit_risk:    str     # low | medium | high | unknown
+    initial_balance: float
 
+
+def build_windows(
+    start: int,
+    end: int,
+    n_folds: int,
+    oos_ratio: float,
+    holdout_ratio: float,
+) -> tuple[list[Window], Window]:
+    """
+    Divide [start, end) in finestre IS scorrevoli con OOS contigue, più un holdout finale.
+    L'holdout riceve anch'esso una finestra IS per la scelta dei parametri.
+    """
+    if n_folds <= 0:
+        raise ValueError("n_folds deve essere maggiore di zero")
+    if not 0 < oos_ratio < 1:
+        raise ValueError("oos_ratio deve essere tra 0 e 1")
+    if not 0 <= holdout_ratio < 1:
+        raise ValueError("holdout_ratio deve essere tra 0 e 1")
+    if end <= start:
+        raise ValueError("Intervallo di date vuoto")
+
+    holdout_start = end - int((end - start) * holdout_ratio)
+    working = holdout_start - start
+
+    # is_len + n_folds × oos_len = working, con oos / (is + oos) = oos_ratio
+    is_over_oos = (1 - oos_ratio) / oos_ratio
+    oos_len = int(working / (n_folds + is_over_oos))
+    is_len  = working - n_folds * oos_len
+
+    windows = [
+        Window(
+            fold=fold,
+            is_start=start + fold * oos_len,
+            is_end=start + fold * oos_len + is_len,
+            oos_start=start + fold * oos_len + is_len,
+            oos_end=start + (fold + 1) * oos_len + is_len,
+        )
+        for fold in range(n_folds)
+    ]
+    holdout = Window(
+        fold=n_folds,
+        is_start=holdout_start - is_len,
+        is_end=holdout_start,
+        oos_start=holdout_start,
+        oos_end=end,
+    )
+    return windows, holdout
+
+
+def expand_grid(grid: dict[str, list]) -> list[dict]:
+    """Tutte le combinazioni della griglia. La prima usa i primi valori di ogni lista."""
+    if not grid:
+        return [{}]
+    keys = list(grid)
+    return [dict(zip(keys, values)) for values in product(*(grid[k] for k in keys))]
+
+
+def apply_params(blocks: list[dict], params: dict) -> list[dict]:
+    """Copie dei blocchi strategia con la variante applicata, entro i limiti di auto-tuning."""
+    bounds = config.SELF_IMPROVE_BOUNDS
+    result = copy.deepcopy(blocks)
+    for block in result:
+        if "min_confidence_offset" in params and "min_confidence" in block:
+            lo, hi = bounds["min_confidence"]
+            block["min_confidence"] = min(hi, max(lo, block["min_confidence"] + params["min_confidence_offset"]))
+        if "tp_atr_scale" in params and "tp_atr_multiplier" in block:
+            lo, hi = bounds["tp_atr_multiplier"]
+            block["tp_atr_multiplier"] = min(hi, max(lo, block["tp_atr_multiplier"] * params["tp_atr_scale"]))
+        if "sl_atr_scale" in params and "sl_atr_multiplier" in block:
+            lo, hi = bounds["sl_atr_multiplier"]
+            block["sl_atr_multiplier"] = min(hi, max(lo, block["sl_atr_multiplier"] * params["sl_atr_scale"]))
+    return result
+
+
+class WalkForward:
+
+    def __init__(
+        self,
+        run_window: Callable[[int, int, dict, float], object],
+        param_grid: Optional[dict[str, list]] = None,
+        n_folds: Optional[int] = None,
+        oos_ratio: Optional[float] = None,
+        holdout_ratio: Optional[float] = None,
+        min_is_trades: Optional[int] = None,
+        progress: Optional[Callable[[str], None]] = None,
+    ):
+        """
+        run_window: (inizio, fine, variante, balance iniziale) → SimResult
+        """
+        self._run      = run_window
+        self._params   = expand_grid(config.BT_WF_PARAM_GRID if param_grid is None else param_grid)
+        self._folds    = n_folds if n_folds is not None else config.BT_WALK_FORWARD_FOLDS
+        self._oos      = oos_ratio if oos_ratio is not None else config.BT_OOS_RATIO
+        self._holdout  = holdout_ratio if holdout_ratio is not None else config.BT_HOLDOUT_RATIO
+        self._min_trades = min_is_trades if min_is_trades is not None else config.BT_WF_MIN_IS_TRADES
+        self._progress = progress or (lambda message: None)
+
+    def run(self, start: int, end: int, initial_balance: float) -> WalkForwardResult:
+        windows, holdout_window = build_windows(start, end, self._folds, self._oos, self._holdout)
+
+        folds: list[FoldResult] = []
+        oos_trades: list = []
+        oos_equity: list = []
+        balance = initial_balance
+
+        for window in windows:
+            self._progress(f"Fold {window.fold + 1}/{len(windows)}: ottimizzazione IS")
+            params, is_metrics = self._select(window, initial_balance)
+
+            self._progress(f"Fold {window.fold + 1}/{len(windows)}: OOS con {params}")
+            result = self._run(window.oos_start, window.oos_end, params, balance)
+            oos_metrics = compute_metrics(result.trades, result.equity_curve, balance)
+            oos_trades.extend(result.trades)
+            oos_equity.extend(result.equity_curve)
+            balance = result.final_balance
+
+            folds.append(FoldResult(
+                window=window,
+                params=params,
+                is_metrics=is_metrics,
+                oos_metrics=oos_metrics,
+                overfit_score=overfit_score(is_metrics, oos_metrics),
+            ))
+
+        self._progress("Holdout: scelta dei parametri")
+        holdout_params, _ = self._select(holdout_window, initial_balance)
+        self._progress(f"Holdout: esecuzione con {holdout_params}")
+        holdout = self._run(holdout_window.oos_start, holdout_window.oos_end, holdout_params, balance)
+
+        return WalkForwardResult(
+            folds=folds,
+            oos_trades=oos_trades,
+            oos_equity=oos_equity,
+            oos_metrics=compute_metrics(oos_trades, oos_equity, initial_balance),
+            holdout_params=holdout_params,
+            holdout_metrics=compute_metrics(holdout.trades, holdout.equity_curve, balance),
+            holdout_trades=holdout.trades,
+            overfit_risk=aggregate_overfit_risk(folds),
+            initial_balance=initial_balance,
+        )
+
+    def _select(self, window: Window, initial_balance: float) -> tuple[dict, dict]:
+        """Sceglie la variante col miglior SQN sulla sola finestra IS."""
+        best_params: Optional[dict] = None
+        best_metrics: Optional[dict] = None
+        base_metrics: Optional[dict] = None
+
+        for params in self._params:
+            result  = self._run(window.is_start, window.is_end, params, initial_balance)
+            metrics = compute_metrics(result.trades, result.equity_curve, initial_balance)
+            if base_metrics is None:
+                base_metrics = metrics
+            if metrics["trades"] < self._min_trades:
+                continue
+            if best_metrics is None or metrics["sqn"] > best_metrics["sqn"]:
+                best_params, best_metrics = params, metrics
+
+        if best_params is None:
+            # Nessuna variante ha trade a sufficienza: resta la configurazione attuale
+            return self._params[0], base_metrics
+        return best_params, best_metrics
+
+
+def overfit_score(is_metrics: dict, oos_metrics: dict) -> float:
+    """0 = OOS come IS, 1 = forte peggioramento. 0.5 se già IS non guadagna."""
+    is_expectancy = is_metrics["expectancy_r"]
+    if is_expectancy <= 0:
+        return 0.5
+    degradation = max(0.0, 1.0 - oos_metrics["expectancy_r"] / is_expectancy)
+    win_rate_drop = max(0.0, is_metrics["win_rate"] - oos_metrics["win_rate"])
+    return min(1.0, 0.6 * degradation + 0.8 * win_rate_drop)
+
+
+def aggregate_overfit_risk(folds: list[FoldResult]) -> str:
+    if not folds:
+        return "unknown"
+    average = sum(f.overfit_score for f in folds) / len(folds)
+    if average < 0.25:
+        return "low"
+    if average < 0.50:
+        return "medium"
+    return "high"
+
+
+# ─── Monte Carlo ──────────────────────────────────────────────────────────────
 
 @dataclass
 class MonteCarloStats:
-    median_return: float
-    percentile_5: float
-    percentile_95: float
-    probability_of_ruin: float   # % of simulations ending in drawdown > 20%
-    expected_max_drawdown: float
-    median_final_balance: float
+    runs:                   int
+    trades_per_run:         int
+    median_return_pct:      float
+    p5_return_pct:          float
+    p95_return_pct:         float
+    median_final_balance:   float
+    prob_of_ruin:           float   # Balance sotto la soglia di rovina
+    ruin_balance_pct:       float
+    prob_drawdown_limit:    float   # Drawdown oltre il kill switch
+    drawdown_limit_pct:     float
+    median_max_drawdown_pct: float
+    p95_max_drawdown_pct:   float
+    sufficient_data:        bool = True
 
 
-class BacktestEngine:
+def monte_carlo(
+    trades: list,
+    starting_balance: float,
+    runs: Optional[int] = None,
+    ruin_balance_pct: Optional[float] = None,
+    drawdown_limit_pct: Optional[float] = None,
+    seed: Optional[int] = 42,
+) -> MonteCarloStats:
+    """Distribuzione dei risultati ricampionando i trade, con sizing sul balance corrente."""
+    if starting_balance <= 0:
+        raise ValueError("starting_balance deve essere maggiore di zero")
 
-    def __init__(self, cfg: dict, strategy_fn: Callable):
-        """
-        Parameters
-        ----------
-        cfg         : Full config dict
-        strategy_fn : Callable(df_htf, df_ltf, cfg) → list[BacktestTrade]
-                      Your strategy function that returns trades for a given data slice.
-        """
-        bt = cfg["backtest"]
-        self.n_folds        = bt["walk_forward_folds"]
-        self.oos_ratio      = bt["oos_ratio"]
-        self.mc_runs        = bt["monte_carlo_runs"]
-        self.commission_pct = bt["commission_pct"] / 100.0
-        self.slippage_pct   = bt["slippage_pct"] / 100.0
-        self.strategy_fn    = strategy_fn
-        self.cfg            = cfg
+    runs = runs if runs is not None else config.BT_MONTE_CARLO_RUNS
+    ruin_pct = ruin_balance_pct if ruin_balance_pct is not None else config.BT_MC_RUIN_BALANCE_PCT
+    limit_pct = drawdown_limit_pct if drawdown_limit_pct is not None else config.RUIN_DRAWDOWN_KILL_PCT
 
-    # ─── Walk-Forward Validation ───────────────────────────────────
-
-    def walk_forward(
-        self,
-        df_htf: pd.DataFrame,
-        df_ltf: pd.DataFrame,
-    ) -> BacktestResult:
-        """
-        Split data into n_folds windows. For each fold:
-          - In-sample (IS):  first (1 - oos_ratio) fraction
-          - Out-of-sample (OOS): last oos_ratio fraction (NEVER used for optimisation)
-
-        The final oos_ratio of total data is always held out as
-        a terminal OOS block — never touched during any fold.
-        """
-        n           = len(df_ltf)
-        # Reserve final 20% as terminal OOS (never seen during fold construction)
-        terminal_oos_start = int(n * 0.80)
-        working_n   = terminal_oos_start
-
-        fold_size   = working_n // self.n_folds
-        oos_size    = int(fold_size * self.oos_ratio)
-        is_size     = fold_size - oos_size
-
-        fold_results = []
-        all_oos_trades: list[BacktestTrade] = []
-
-        for fold_id in range(self.n_folds):
-            fold_start = fold_id * fold_size
-            fold_end   = fold_start + fold_size
-
-            is_start   = fold_start
-            is_end     = fold_start + is_size
-            oos_start  = is_end
-            oos_end    = fold_end
-
-            # Align HTF slice
-            ratio_htf = len(df_htf) / n
-            htf_is    = df_htf.iloc[int(is_start * ratio_htf): int(is_end * ratio_htf)].reset_index(drop=True)
-            htf_oos   = df_htf.iloc[int(oos_start * ratio_htf): int(oos_end * ratio_htf)].reset_index(drop=True)
-            ltf_is    = df_ltf.iloc[is_start:is_end].reset_index(drop=True)
-            ltf_oos   = df_ltf.iloc[oos_start:oos_end].reset_index(drop=True)
-
-            if len(ltf_is) < 100 or len(ltf_oos) < 20:
-                logger.warning("Fold %d: insufficient data, skipping", fold_id)
-                continue
-
-            logger.info("Fold %d: IS=%d-%d OOS=%d-%d", fold_id, is_start, is_end, oos_start, oos_end)
-
-            # Run strategy on IS (for metrics only — no parameter optimisation here)
-            is_trades  = self._run_strategy(htf_is, ltf_is)
-            oos_trades = self._run_strategy(htf_oos, ltf_oos)
-
-            # Apply realistic costs to all trades
-            is_trades  = [self._apply_costs(t) for t in is_trades]
-            oos_trades = [self._apply_costs(t) for t in oos_trades]
-
-            all_oos_trades.extend(oos_trades)
-
-            is_metrics  = self._compute_metrics(is_trades)
-            oos_metrics = self._compute_metrics(oos_trades)
-
-            # Overfitting score: how much worse is OOS vs IS?
-            # If IS expectancy is 3× OOS expectancy → likely overfit
-            overfit = self._overfitting_score(is_metrics, oos_metrics)
-
-            fold_results.append(FoldResult(
-                fold_id=fold_id,
-                is_start=is_start, is_end=is_end,
-                oos_start=oos_start, oos_end=oos_end,
-                is_trades=is_trades, oos_trades=oos_trades,
-                is_win_rate=is_metrics["win_rate"],
-                oos_win_rate=oos_metrics["win_rate"],
-                is_expectancy=is_metrics["expectancy"],
-                oos_expectancy=oos_metrics["expectancy"],
-                is_profit_factor=is_metrics["profit_factor"],
-                oos_profit_factor=oos_metrics["profit_factor"],
-                overfitting_score=overfit,
-            ))
-
-        # Terminal OOS (never seen in any fold)
-        htf_terminal = df_htf.iloc[int(terminal_oos_start * ratio_htf):].reset_index(drop=True)
-        ltf_terminal = df_ltf.iloc[terminal_oos_start:].reset_index(drop=True)
-        terminal_trades = [self._apply_costs(t) for t in self._run_strategy(htf_terminal, ltf_terminal)]
-        all_oos_trades.extend(terminal_trades)
-
-        # Aggregate OOS metrics
-        all_metrics   = self._compute_metrics(all_oos_trades)
-        overfit_risk  = self._aggregate_overfit_risk(fold_results)
-
-        result = BacktestResult(
-            fold_results=fold_results,
-            all_oos_trades=all_oos_trades,
-            total_win_rate=all_metrics["win_rate"],
-            total_expectancy=all_metrics["expectancy"],
-            total_profit_factor=all_metrics["profit_factor"],
-            max_drawdown=all_metrics["max_drawdown"],
-            sharpe_ratio=all_metrics["sharpe"],
-            calmar_ratio=all_metrics["calmar"],
-            total_return_pct=all_metrics["total_return_pct"],
-            overfitting_risk=overfit_risk,
-            summary=self._build_summary(all_metrics, fold_results, overfit_risk),
+    if len(trades) < 10:
+        return MonteCarloStats(
+            runs=0, trades_per_run=len(trades),
+            median_return_pct=0.0, p5_return_pct=0.0, p95_return_pct=0.0,
+            median_final_balance=starting_balance,
+            prob_of_ruin=0.0, ruin_balance_pct=ruin_pct,
+            prob_drawdown_limit=0.0, drawdown_limit_pct=limit_pct,
+            median_max_drawdown_pct=0.0, p95_max_drawdown_pct=0.0,
+            sufficient_data=False,
         )
 
-        logger.info(
-            "Walk-forward complete: WR=%.1f%% Exp=%.3f PF=%.2f DD=%.1f%% Sharpe=%.2f Overfit=%s",
-            result.total_win_rate * 100, result.total_expectancy,
-            result.total_profit_factor, result.max_drawdown * 100,
-            result.sharpe_ratio, result.overfitting_risk
-        )
-        return result
+    samples = [
+        (t.r_multiple, t.risk_amount / t.balance_at_entry)
+        for t in trades
+        if t.balance_at_entry > 0
+    ]
+    ruin_level = starting_balance * ruin_pct / 100
+    rng = random.Random(seed)
 
-    # ─── Monte Carlo Simulation ────────────────────────────────────
+    finals: list[float] = []
+    drawdowns: list[float] = []
+    ruined = 0
+    over_limit = 0
 
-    def monte_carlo(
-        self,
-        trades: list[BacktestTrade],
-        starting_balance: float = 5000.0,
-    ) -> MonteCarloStats:
-        """
-        Randomly resample the trade sequence self.mc_runs times.
-        Estimates the distribution of outcomes and probability of ruin.
-        """
-        if len(trades) < 10:
-            logger.warning("Monte Carlo: insufficient trades (%d)", len(trades))
-            return MonteCarloStats(0, 0, 0, 1.0, 1.0, starting_balance)
+    for _ in range(runs):
+        balance = peak = starting_balance
+        worst = 0.0
+        was_ruined = False
+        for r_multiple, risk_fraction in rng.choices(samples, k=len(samples)):
+            balance += balance * risk_fraction * r_multiple
+            peak = max(peak, balance)
+            worst = max(worst, (peak - balance) / peak)
+            if balance <= ruin_level:
+                was_ruined = True
+                break
+        finals.append(balance)
+        drawdowns.append(worst)
+        ruined += int(was_ruined)
+        over_limit += int(worst * 100 >= limit_pct)
 
-        r_multiples = [t.r_multiple for t in trades]
-        risk_per_trade = starting_balance * 0.01  # 1% risk assumption
+    finals.sort()
+    drawdowns.sort()
+    to_return = lambda value: (value / starting_balance - 1) * 100
 
-        final_balances = []
-        max_drawdowns  = []
-        ruin_count     = 0
-        ruin_threshold = 0.20  # 20% drawdown = "ruin" for this simulation
+    return MonteCarloStats(
+        runs=runs,
+        trades_per_run=len(samples),
+        median_return_pct=to_return(_percentile(finals, 0.50)),
+        p5_return_pct=to_return(_percentile(finals, 0.05)),
+        p95_return_pct=to_return(_percentile(finals, 0.95)),
+        median_final_balance=round(_percentile(finals, 0.50), 2),
+        prob_of_ruin=ruined / runs,
+        ruin_balance_pct=ruin_pct,
+        prob_drawdown_limit=over_limit / runs,
+        drawdown_limit_pct=limit_pct,
+        median_max_drawdown_pct=_percentile(drawdowns, 0.50) * 100,
+        p95_max_drawdown_pct=_percentile(drawdowns, 0.95) * 100,
+    )
 
-        for _ in range(self.mc_runs):
-            sequence    = random.choices(r_multiples, k=len(r_multiples))
-            balance     = starting_balance
-            peak        = starting_balance
-            max_dd      = 0.0
 
-            for r in sequence:
-                pnl      = r * risk_per_trade
-                balance += pnl
-                peak     = max(peak, balance)
-                dd       = (peak - balance) / peak if peak > 0 else 0.0
-                max_dd   = max(max_dd, dd)
-
-                if balance <= 0:
-                    balance = 0.0
-                    break
-
-            final_balances.append(balance)
-            max_drawdowns.append(max_dd)
-            if max_dd >= ruin_threshold:
-                ruin_count += 1
-
-        final_balances.sort()
-        n = len(final_balances)
-
-        stats = MonteCarloStats(
-            median_return=(final_balances[n // 2] - starting_balance) / starting_balance,
-            percentile_5=(final_balances[int(n * 0.05)] - starting_balance) / starting_balance,
-            percentile_95=(final_balances[int(n * 0.95)] - starting_balance) / starting_balance,
-            probability_of_ruin=ruin_count / self.mc_runs,
-            expected_max_drawdown=sum(max_drawdowns) / len(max_drawdowns),
-            median_final_balance=final_balances[n // 2],
-        )
-
-        logger.info(
-            "Monte Carlo (%d runs): median=%.1f%% 5th=%.1f%% POR=%.1f%% E[MDD]=%.1f%%",
-            self.mc_runs,
-            stats.median_return * 100, stats.percentile_5 * 100,
-            stats.probability_of_ruin * 100, stats.expected_max_drawdown * 100
-        )
-        return stats
-
-    # ─── Helpers ──────────────────────────────────────────────────
-
-    def _run_strategy(
-        self,
-        df_htf: pd.DataFrame,
-        df_ltf: pd.DataFrame,
-    ) -> list[BacktestTrade]:
-        """Delegate to the injected strategy function."""
-        try:
-            return self.strategy_fn(df_htf, df_ltf, self.cfg)
-        except Exception as e:
-            logger.error("Strategy function raised during backtest: %s", e)
-            return []
-
-    def _apply_costs(self, trade: BacktestTrade) -> BacktestTrade:
-        """Deduct commission and slippage from trade PnL."""
-        trade_value = trade.entry_price * trade.position_size
-        cost        = trade_value * (self.commission_pct * 2 + self.slippage_pct)
-        trade.commission = cost
-        trade.pnl       -= cost
-        trade.was_winner = trade.pnl > 0
-        return trade
-
-    def _compute_metrics(self, trades: list[BacktestTrade]) -> dict:
-        if not trades:
-            return {
-                "win_rate": 0.0, "expectancy": 0.0, "profit_factor": 0.0,
-                "max_drawdown": 0.0, "sharpe": 0.0, "calmar": 0.0,
-                "total_return_pct": 0.0,
-            }
-
-        winners = [t for t in trades if t.was_winner]
-        losers  = [t for t in trades if not t.was_winner]
-
-        win_rate      = len(winners) / len(trades)
-        expectancy    = sum(t.r_multiple for t in trades) / len(trades)
-        gross_profit  = sum(t.pnl for t in winners)
-        gross_loss    = abs(sum(t.pnl for t in losers))
-        profit_factor = gross_profit / gross_loss if gross_loss > 0 else float("inf")
-
-        # Drawdown on cumulative PnL curve
-        cumulative = 0.0
-        peak       = 0.0
-        max_dd     = 0.0
-        for t in trades:
-            cumulative += t.pnl
-            peak        = max(peak, cumulative)
-            dd          = (peak - cumulative) / peak if peak > 0 else 0.0
-            max_dd      = max(max_dd, dd)
-
-        # Sharpe (R-multiple based)
-        rs = [t.r_multiple for t in trades]
-        mean_r = sum(rs) / len(rs)
-        std_r  = math.sqrt(sum((r - mean_r) ** 2 for r in rs) / len(rs)) if len(rs) > 1 else 0.0
-        sharpe = (mean_r / std_r) * math.sqrt(252) if std_r > 0 else 0.0
-
-        total_pnl        = sum(t.pnl for t in trades)
-        total_return_pct = total_pnl / 5000.0 * 100  # Relative to starting capital
-
-        calmar = (total_return_pct / 100) / max_dd if max_dd > 0 else 0.0
-
-        return {
-            "win_rate": win_rate, "expectancy": expectancy,
-            "profit_factor": profit_factor, "max_drawdown": max_dd,
-            "sharpe": sharpe, "calmar": calmar,
-            "total_return_pct": total_return_pct,
-        }
-
-    def _overfitting_score(self, is_m: dict, oos_m: dict) -> float:
-        """
-        Score 0–1 where 0 = no overfit, 1 = severe overfit.
-        Based on degradation of expectancy and win rate IS→OOS.
-        """
-        if is_m["expectancy"] <= 0:
-            return 0.5  # Neutral if IS isn't even profitable
-
-        exp_degradation = max(0.0, 1.0 - (oos_m["expectancy"] / (is_m["expectancy"] + 1e-9)))
-        wr_degradation  = max(0.0, is_m["win_rate"] - oos_m["win_rate"])
-
-        return min(1.0, 0.6 * exp_degradation + 0.4 * wr_degradation * 2)
-
-    def _aggregate_overfit_risk(self, folds: list[FoldResult]) -> str:
-        if not folds:
-            return "unknown"
-        avg_overfit = sum(f.overfitting_score for f in folds) / len(folds)
-        if avg_overfit < 0.25:
-            return "low"
-        if avg_overfit < 0.50:
-            return "medium"
-        return "high"
-
-    def _build_summary(self, m: dict, folds: list[FoldResult], overfit: str) -> str:
-        return (
-            f"Walk-Forward ({len(folds)} folds) | "
-            f"OOS WR: {m['win_rate']:.1%} | "
-            f"Expectancy: {m['expectancy']:.3f}R | "
-            f"PF: {m['profit_factor']:.2f} | "
-            f"MDD: {m['max_drawdown']:.1%} | "
-            f"Sharpe: {m['sharpe']:.2f} | "
-            f"Return: {m['total_return_pct']:.1f}% | "
-            f"Overfit risk: {overfit}"
-        )
+def _percentile(ordered: list[float], fraction: float) -> float:
+    return ordered[min(len(ordered) - 1, int(len(ordered) * fraction))]

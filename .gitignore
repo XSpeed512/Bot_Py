@@ -1,0 +1,19 @@
+# Credenziali: mai su git
+config_local.py
+.env
+
+# Ambiente Python
+.venv/
+__pycache__/
+*.pyc
+
+# Dati locali del bot: trade, stato del conto, log, risultati
+*.db
+*.db-journal
+logs/
+state/
+backtest/results/
+
+# Impostazioni locali dell'editor e di Claude Code
+.claude/
+.vscode/
