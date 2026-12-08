@@ -30,7 +30,10 @@ import config
 from utils.logger import get_logger
 from utils.server_time import server_to_utc
 from data.market_data import MarketData
-from execution.broker_connector import open_trade, get_positions, STATUS_EMERGENCY_CLOSED
+from execution.broker_connector import (
+    open_trade, get_positions,
+    STATUS_EMERGENCY_CLOSED, STATUS_OPENED, STATUS_REJECTED, STATUS_UNPROTECTED, STATUS_UNVERIFIED,
+)
 from execution.reconciliation import reconcile_trades
 from risk.risk_manager import RiskManager
 from risk.position_manager import manage_positions
@@ -312,17 +315,7 @@ def run(paper_mode: bool = False) -> None:
                             f" motivo={order.reason}" if order.reason else "",
                         )
                         signal.ticket = order.ticket
-                        if order.status == STATUS_EMERGENCY_CLOSED:
-                            send_alert(
-                                f"emergency_{order.ticket}",
-                                f"ATTENZIONE: posizione {symbol} {order.ticket} richiusa d'emergenza: {order.reason}",
-                            )
-                        else:
-                            send_alert(
-                                f"opened_{order.ticket}",
-                                f"Aperto {symbol} {signal.direction.upper()} [{signal.strategy_name}] "
-                                f"{order.filled_volume or order.requested_volume} lotti, ticket {order.ticket}",
-                            )
+                        _notify_order(order, symbol, signal.direction, signal.strategy_name)
                         active_keys.add(key)
                         if order.status != STATUS_EMERGENCY_CLOSED:
                             open_count += 1
@@ -357,14 +350,7 @@ def run(paper_mode: bool = False) -> None:
                             ),
                         )
                     else:
-                        logger.error(
-                            "Ordine non aperto | %s [%s] — %s",
-                            symbol, signal.strategy_name, order.reason,
-                        )
-                        send_alert(
-                            f"order_failed_{symbol}",
-                            f"Ordine non aperto su {symbol} [{signal.strategy_name}]: {order.reason}",
-                        )
+                        _notify_order_without_ticket(order, symbol, signal.strategy_name)
 
             _sleep_to_next_second(loop_start)
 
@@ -498,6 +484,77 @@ def _enrich_positions_with_strategy(
 #   • Posizioni aperte (SL/TP/trailing) vengono aggiornate ogni 1s
 #   • La candle chiusa viene riconosciuta nei primi secondi, non dopo 60s
 _last_candle_ts: dict[str, datetime] = {}  # symbol -> ultimo H1 timestamp visto
+
+
+def _order_notification(order, symbol: str, direction: str, strategy: str) -> tuple[str, str, bool]:
+    """
+    Chiave, testo e gravità dell'avviso per un ordine con ticket. Solo una posizione
+    verificata e protetta conta come apertura normale: ogni altro stato, anche
+    sconosciuto, chiede un controllo.
+    """
+    ticket = order.ticket
+    volume = order.filled_volume or order.requested_volume
+    what   = f"{symbol} {direction.upper()} [{strategy}] {volume} lotti, ticket {ticket}"
+    reason = f": {order.reason}" if order.reason else ""
+    if order.status == STATUS_OPENED:
+        return f"opened_{ticket}", f"Aperto {what}", False
+    if order.status == STATUS_EMERGENCY_CLOSED:
+        return (
+            f"emergency_{ticket}",
+            f"ATTENZIONE: posizione {what} richiusa d'emergenza{reason}",
+            True,
+        )
+    if order.status == STATUS_UNPROTECTED:
+        return (
+            f"unprotected_{ticket}",
+            f"CRITICO: posizione {what} probabilmente ancora aperta SENZA protezione adeguata: "
+            f"chiusura d'emergenza fallita{reason}. Controllare subito su MT5.",
+            True,
+        )
+    if order.status == STATUS_UNVERIFIED:
+        return (
+            f"unverified_{ticket}",
+            f"Esecuzione non ancora verificata: {what}{reason}. "
+            f"Posizione non visibile su MT5, la riconciliazione la ricontrollerà.",
+            True,
+        )
+    return (
+        f"order_status_{ticket}",
+        f"Stato ordine sconosciuto '{order.status}' per {what}{reason}. Controllare su MT5.",
+        True,
+    )
+
+
+def _notify_order_without_ticket(order, symbol: str, strategy: str) -> None:
+    """
+    Senza ticket non c'è nulla da registrare. Solo un rifiuto è sicuramente
+    "non aperto": ogni altro stato può nascondere una posizione sul broker.
+    """
+    try:
+        if order.status == STATUS_REJECTED:
+            logger.error("Ordine non aperto | %s [%s] — %s", symbol, strategy, order.reason)
+            send_alert(f"order_failed_{symbol}", f"Ordine non aperto su {symbol} [{strategy}]: {order.reason}")
+            return
+        text = (
+            f"CRITICO: ordine su {symbol} [{strategy}] con stato '{order.status}' ma senza ticket"
+            f"{': ' + order.reason if order.reason else ''}. Una posizione potrebbe esistere su MT5: "
+            f"controllare il terminale; la riconciliazione adotta le posizioni del bot non registrate."
+        )
+        logger.critical(text)
+        send_alert(f"order_no_ticket_{symbol}", text)
+    except Exception:
+        logger.exception("Avviso per l'ordine su %s non inviato", symbol)
+
+
+def _notify_order(order, symbol: str, direction: str, strategy: str) -> None:
+    """Un errore nell'avviso non deve impedire di registrare la posizione."""
+    try:
+        key, text, critical = _order_notification(order, symbol, direction, strategy)
+        if critical:
+            logger.critical(text)
+        send_alert(key, text)
+    except Exception:
+        logger.exception("Avviso per il ticket %s non inviato", getattr(order, "ticket", "?"))
 
 
 def _decision_time(df_ltf: Optional["pd.DataFrame"]) -> Optional[datetime]:

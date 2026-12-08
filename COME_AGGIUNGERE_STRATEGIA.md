@@ -11,6 +11,7 @@ Crea `strategy/my_strategy.py` ereditando da `BaseStrategy`:
 
 ```python
 from strategy.base_strategy import BaseStrategy, TradeSignal
+from signals.scoring import Direction as D
 from typing import Optional
 from datetime import datetime
 import pandas as pd
@@ -55,44 +56,41 @@ class MyStrategy(BaseStrategy):
 
         direction = None
         if rsi < p.get("rsi_oversold", 35) and price > ema50:
-            direction = "BUY"
+            direction = D.LONG
         elif rsi > p.get("rsi_overbought", 65) and price < ema50:
-            direction = "SELL"
+            direction = D.SHORT
 
         if direction is None:
             return None
 
-        # ── Calcolo SL/TP/volume tramite RiskManager ──────────────
+        # ── Confidence: calcolala tu (0-100), poi la soglia adattiva ──
+        confidence = 70.0   # esempio: sostituire con il proprio punteggio
+        min_conf = self.get_adaptive_min_confidence(regime_name, direction.value)
+        if confidence < min_conf:
+            return None
+
+        # ── SL, TP e volume dal RiskManager: restituisce un TradeSetup ──
         setup = self.risk_manager.compute_trade_setup(
             symbol=symbol,
             direction=direction,
-            entry_price=price,
-            atr=atr,
+            df_ltf=df_ltf,
+            confidence=confidence,
+            atr_ratio=1.0,          # trend_following.py usa regime.atr_ratio del RegimeDetector
+            open_positions=open_positions_count,
             strategy_cfg=self.cfg,
         )
-        if setup is None:
-            return None
-
-        # ── Confidence adattiva (si abbassa se il setup ha storicamente
-        #    performato male, si alza se ha performato bene) ────────
-        min_conf = self.get_adaptive_min_confidence(regime_name, direction)
-        if setup["confidence"] < min_conf:
+        if not setup.approved:      # es. R/R sotto 1,5 o lotto minimo oltre il budget
             return None
 
         return TradeSignal(
-            symbol=symbol,
-            strategy_name=self.name,
-            direction=direction,
-            entry_price=price,
-            stop_loss=setup["sl"],
-            take_profit=setup["tp"],
-            volume=setup["volume"],
-            regime=regime_name,
-            atr=atr,
-            r_r_ratio=setup["rr"],
-            confidence=setup["confidence"],
-            trade_quality=setup.get("trade_quality", 0.0),
-            risk_score=setup.get("risk_score", 0.0),
+            symbol=symbol, strategy_name=self.name,
+            direction=setup.direction,
+            entry_price=setup.entry_price, stop_loss=setup.stop_loss,
+            take_profit=setup.take_profit, volume=setup.volume,
+            risk_budget=setup.risk_budget, risk_amount=setup.risk_amount,
+            regime=regime_name, atr=setup.atr, r_r_ratio=setup.r_r_ratio,
+            confidence=round(confidence, 1),
+            trade_quality=0.0, risk_score=0.0,
         )
 ```
 
@@ -175,7 +173,7 @@ STRATEGY_REGISTRY: dict[str, str] = {
 
 - Il bot carica la strategia al prossimo avvio (o immediatamente se usi `register_strategy()` a runtime)
 - Il `PerformanceTracker` traccia i trade di questa strategia **separatamente** dalle altre
-- Dopo **20 trade chiusi**, il tracker inizia ad **auto-adattare** i parametri di questa strategia in modo indipendente (confidence, RSI, SL/TP multiplier)
+- Dopo **20 trade chiusi**, il tracker può **proporre** modifiche ai parametri di questa strategia. Con `SELF_IMPROVE_MODE = "shadow"` (impostazione attuale) le proposte vengono solo confrontate e registrate, non applicate
 - I setup_stats (regime × direction) sono tracciati con chiave `my_strategy|regime_direction`
 - All'avvio del bot, le statistiche per-strategia vengono loggiate includendo la nuova strategia
 

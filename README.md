@@ -44,10 +44,15 @@ AdaptiveBot/
 │
 ├── main.py                      ← Entry point, main trading loop
 ├── config.py                    ← All parameters (edit this to configure)
+├── config_local.example.py      ← Template for config_local.py (MT5 credentials, not in git)
+├── AdaptiveBot.bat              ← Opens the desktop app
 ├── requirements.txt
 │
 ├── strategy/
-│   ├── entry_strategy.py        ← Full signal pipeline (regime→MTF→score→filter→risk)
+│   ├── strategy_manager.py      ← Runs every enabled strategy on each new H1 candle
+│   ├── base_strategy.py         ← Base class and TradeSignal
+│   ├── trend_following.py, pullback_trend.py, mean_reversion.py, breakout.py
+│   ├── sessions.py              ← Trading sessions (London, New York, Asian)
 │   ├── regime.py                ← Market regime detector (ADX, BBW, ATR)
 │   └── mtf.py                   ← Multi-timeframe alignment engine
 │
@@ -58,6 +63,7 @@ AdaptiveBot/
 ├── risk/
 │   ├── risk_manager.py          ← Translates risk params to MT5 lot sizes
 │   ├── risk_engine.py           ← Core ATR/Kelly/ruin-protection logic
+│   ├── sizing.py                ← Position size from the loss MT5 computes at the stop
 │   └── position_manager.py      ← Break-even and trailing stop management
 │
 ├── execution/
@@ -79,13 +85,25 @@ AdaptiveBot/
 ├── backtest/
 │   ├── portfolio.py             ← Portfolio simulator sharing risk and position logic with the live loop
 │   ├── engine.py                ← Metrics, walk-forward, Monte Carlo
+│   ├── fx.py                    ← Historical exchange rates for amounts in account currency
+│   ├── demo_replay.py           ← Replays the demo and compares it trade by trade
 │   └── historical_runner.py     ← Command line entry point; results saved in backtest/results/
 │
+├── ops/
+│   ├── supervisor.py            ← Restarts the bot after a crash or a missing heartbeat
+│   └── runtime.py               ← Heartbeat, kill switch, stop request, single instance
+│
+├── app/                         ← Local desktop app (dashboard, trades, strategies, backtest)
+│
 ├── news/
-│   └── news_filter.py           ← Economic calendar filter (stub, ready to integrate)
+│   └── news_filter.py           ← Placeholder, disabled (NEWS_FILTER_ENABLED = False)
 │
 ├── utils/
-│   └── logger.py                ← Rotating file + console logger
+│   ├── logger.py                ← Rotating file + console logger
+│   ├── alerts.py                ← Alerts to logs/alerts.log (Telegram optional)
+│   └── server_time.py           ← MT5 server time ↔ UTC, shared by bot and backtest
+│
+├── tests/                       ← Unit tests: python -m unittest discover -s tests -t .
 │
 └── logs/
     └── bot.log                  ← Runtime log (auto-created, rotates at 10 MB)
@@ -122,9 +140,11 @@ Optionally adjust symbols and risk parameters:
 ```python
 SYMBOLS = ["EURUSD", "GBPUSD", "XAUUSD", "XUSTEC", "XUS500", "XUS30"]
 
-RISK_PER_TRADE_PCT   = 1.0   # Max % of balance risked per trade
-MAX_OPEN_TRADES      = 3
-SCORE_MIN_CONFIDENCE = 65    # Minimum signal confidence (0–100) to enter
+RISK_PER_TRADE_PCT   = 1.0     # Max % of capital risked per trade
+KELLY_MIN_CAPITAL    = 1000.0  # Below this capital the Kelly fraction is not applied
+MAX_OPEN_TRADES      = 4
+# Minimum confidence, SL/TP multipliers and Kelly fraction are per strategy:
+# see the STRAT_TREND, STRAT_PULLBACK, STRAT_MEAN_REV and STRAT_BREAKOUT blocks.
 ```
 
 ### 3. Run in Paper Mode (recommended first)
@@ -164,20 +184,20 @@ ops\start_bot.bat
 
 Il kill switch non chiude le posizioni aperte: per farlo si usa il terminale MT5.
 
-**Avvio automatico all'accesso a Windows** (`-Remove` per toglierlo). Il bot parte solo con l'utente collegato e il PC acceso:
+**Avvio automatico all'accesso a Windows** (opzionale, attualmente non usato; `-Remove` per toglierlo). Il bot parte solo con l'utente collegato e il PC acceso:
 
 ```bash
 powershell -ExecutionPolicy Bypass -File ops\install_autostart.ps1
 ```
 
-**Avvisi su Telegram:** impostare le variabili d'ambiente `BOT_TELEGRAM_TOKEN` e `BOT_TELEGRAM_CHAT_ID`.
+**Avvisi su Telegram** (opzionale, attualmente non usato): impostare le variabili d'ambiente `BOT_TELEGRAM_TOKEN` e `BOT_TELEGRAM_CHAT_ID`.
 Senza, gli avvisi finiscono solo in `logs/alerts.log`.
 
 ---
 
 ## How It Works — Signal Pipeline
 
-Every 60 seconds (configurable via `LOOP_INTERVAL_SECONDS`), for each symbol:
+The loop runs every second (open positions are managed continuously). New signals are evaluated only when a new H1 candle closes, for each symbol and each enabled strategy. The values below are typical: weights, thresholds and multipliers are set per strategy in `config.py`.
 
 ```
 1. Download H4 (HTF) + H1 (LTF) OHLCV from MT5
@@ -206,12 +226,15 @@ Every 60 seconds (configurable via `LOOP_INTERVAL_SECONDS`), for each symbol:
    MACD disagrees?                  → Confidence -5
          ↓
 6. Risk Management
-   SL   = entry ± 1.5 × ATR
-   TP   = entry ± 3.0 × ATR  (minimum 2:1 R/R enforced)
-   Size = Kelly(0.25) × (balance × 1% risk) / SL distance
+   SL   = entry ± ATR × sl_atr_multiplier (1.2–2.0 by strategy)
+   TP   = entry ± ATR × tp_atr_multiplier (minimum 1.5 R/R enforced)
+   Budget = capital × 1% × confidence factor (0.6–1.0) × Kelly (0.25 or 0.20 by strategy;
+            not applied below KELLY_MIN_CAPITAL). Capital = the lower of balance and equity
+   Size = largest lot whose loss at the stop, computed by MT5, fits the budget.
+          If even the minimum lot exceeds it, the trade is rejected, never forced.
          ↓
 7. Ruin Protection Checks
-   Daily loss < 3%?  Max drawdown < 8%?
+   Daily loss < 3%?  Weekly loss < 5%?  Max drawdown < 8%?
    ATR ratio < 2.5×? Consecutive losses < 4?
          ↓
 8. Execute Order on MT5
@@ -223,14 +246,17 @@ Every 60 seconds (configurable via `LOOP_INTERVAL_SECONDS`), for each symbol:
 
 | Parameter | Default | Description |
 |---|---|---|
-| `RISK_PER_TRADE_PCT` | 1.0% | Maximum balance at risk per trade |
-| `MAX_OPEN_TRADES` | 3 | Maximum simultaneous positions |
-| `SL_ATR_MULTIPLIER` | 1.5 | Stop loss = entry ± ATR × this |
-| `TP_ATR_MULTIPLIER` | 3.0 | Take profit = entry ± ATR × this |
-| `KELLY_FRACTION` | 0.25 | Fraction of full Kelly sizing (conservative) |
-| `BREAKEVEN_R` | 1.0 | Move SL to break-even after +1R profit |
-| `TRAILING_START_R` | 2.0 | Activate trailing stop after +2R profit |
+| `RISK_PER_TRADE_PCT` | 1.0% | Maximum capital at risk per trade, before confidence and Kelly reductions |
+| `KELLY_MIN_CAPITAL` | 1000 | Below this capital the Kelly fraction is not applied |
+| `MAX_OPEN_TRADES` | 4 | Maximum simultaneous positions |
+| `MAX_POSITIONS_PER_SYMBOL` | 2 | Maximum positions on the same symbol (different strategies) |
+| `sl_atr_multiplier` | 1.2–2.0 | Per strategy: stop loss = entry ± ATR × this |
+| `tp_atr_multiplier` | 2.5–4.0 | Per strategy: take profit = entry ± ATR × this (Mean Reversion targets the central EMA) |
+| `kelly_fraction` | 0.25 / 0.20 | Per strategy: fraction of full Kelly sizing (conservative) |
+| `breakeven_r` | 0.8–1.5 | Per strategy: move SL to break-even after this profit in R |
+| `trailing_start_r` | 1.2–2.0 | Per strategy: activate the trailing stop after this profit in R |
 | `RUIN_MAX_DAILY_LOSS_PCT` | 3.0% | Halt trading for the rest of the day |
+| `WEEKLY_LOSS_LIMIT_PCT` | 5.0% | Halt trading for the rest of the week |
 | `RUIN_MAX_CONSEC_LOSSES` | 4 | Pause 4 hours after 4 consecutive losses |
 | `RUIN_DRAWDOWN_KILL_PCT` | 8.0% | Emergency halt if account drawdown exceeds this |
 
@@ -319,7 +345,7 @@ The framework adds:
 - **Monte Carlo simulation** — resamples trades with position size following the current balance; ruin is the balance falling below `BT_MC_RUIN_BALANCE_PCT`, reported apart from the kill switch drawdown
 - **Overfitting score** — flags parameters whose in-sample performance degrades out-of-sample
 
-Known limits: profit conversion uses today's exchange rate and swaps use today's values, so historical amounts are approximate while R-multiples are not. M1 depth depends on the terminal's "Max bars in chart" setting.
+Known limits: amounts are converted with historical exchange rates, but margin and swaps use today's values. Historical spreads are raised by `BT_SPREAD_ADD_POINTS`, measured on recent demo ticks. `BT_OPERATING_HOURS` simulates the hours the bot is switched on (default 8-20 Rome time, Monday to Friday; `None` = always on). M1 depth depends on the terminal's "Max bars in chart" setting.
 
 ---
 
@@ -328,10 +354,7 @@ Known limits: profit conversion uses today's exchange rate and swaps use today's
 All parameters live in `config.py`. The most commonly adjusted sections:
 
 ```python
-# ── Credentials ────────────────────────────────────────────
-MT5_LOGIN    = 0
-MT5_PASSWORD = ""
-MT5_SERVER   = ""
+# ── Credentials: in config_local.py, never in config.py ────
 
 # ── Instruments & Timeframes ───────────────────────────────
 SYMBOLS       = ["EURUSD", "GBPUSD", "XAUUSD", "XUSTEC", "XUS500", "XUS30"]
@@ -343,24 +366,17 @@ REGIME_ADX_TRENDING_THRESHOLD  = 25
 REGIME_BBW_TRENDING_RATIO      = 1.0
 REGIME_ATR_HIGH_VOL_MULTIPLIER = 1.5
 
-# ── Confidence Scoring ─────────────────────────────────────
-SCORE_MIN_CONFIDENCE = 65   # 0–100
-SCORE_MIN_QUALITY    = 60
-SCORE_MAX_RISK       = 40
-
-# ── Entry Filters ──────────────────────────────────────────
-SESSION_FILTER_ENABLED = True
-SESSION_ALLOWED        = ["london", "new_york"]
-FILTER_MAX_SPREAD_PCT  = 0.05
+# ── Strategies: STRAT_TREND, STRAT_PULLBACK, STRAT_MEAN_REV, STRAT_BREAKOUT ──
+# Each block holds its own min_confidence, score weights, session_filter,
+# max_spread_pct, SL/TP multipliers, kelly_fraction, break-even and trailing.
 
 # ── Risk ───────────────────────────────────────────────────
-RISK_PER_TRADE_PCT  = 1.0
-SL_ATR_MULTIPLIER   = 1.5
-TP_ATR_MULTIPLIER   = 3.0
-KELLY_FRACTION      = 0.25
-
-# ── Loop ───────────────────────────────────────────────────
-LOOP_INTERVAL_SECONDS = 60
+RISK_PER_TRADE_PCT       = 1.0
+KELLY_MIN_CAPITAL        = 1000.0
+MAX_OPEN_TRADES          = 4
+MAX_POSITIONS_PER_SYMBOL = 2
+RUIN_MAX_DAILY_LOSS_PCT  = 3.0  # DAILY_LOSS_LIMIT_PCT is not used
+WEEKLY_LOSS_LIMIT_PCT    = 5.0
 ```
 
 ---
@@ -368,9 +384,9 @@ LOOP_INTERVAL_SECONDS = 60
 ## Important Notes
 
 - **Always test on a demo account first.** Run in `--paper` mode for at least 1–2 weeks and verify signals look sensible before enabling live orders.
-- The **self-improvement system requires 30 completed trades** before it starts adapting parameters. Be patient — the system gets smarter over time.
-- The **news filter** (`news/news_filter.py`) is a placeholder ready for integration. Connect a real economic calendar API (e.g. Forex Factory, Trading Economics) before trading high-impact news events.
-- Position sizing uses a **0.25 Kelly fraction** — conservative by design. Full Kelly is theoretically optimal but in practice leads to large drawdowns; the fraction adds a meaningful safety buffer.
+- The **self-improvement system needs 20 closed trades per strategy** before it proposes changes, and with `SELF_IMPROVE_MODE = "shadow"` (the default) it only compares and records them.
+- The **news filter** (`news/news_filter.py`) is a disabled placeholder (`NEWS_FILTER_ENABLED = False`). It is kept for possible future use; no news source is planned for now.
+- Position sizing uses a **0.25 or 0.20 Kelly fraction** depending on the strategy, conservative by design. Below `KELLY_MIN_CAPITAL` the fraction is not applied. Even then the trade is rejected when the minimum lot would lose more than the budget: on very small accounts most signals are skipped.
 - The bot uses **H4 for trend direction and H1 for entries**. If you change timeframes, adjust `CANDLES_LOOKBACK` and `CANDLES_LOOKBACK_HTF` accordingly to ensure enough bars are available for all indicators.
 
 ---
@@ -403,37 +419,12 @@ MIT License — free to use, modify, and distribute.
 
 ---
 
-## RIEPILOGO BACKTESTING STORICO
+## Risultati
 
+Il riepilogo che stava qui veniva da un backtest precedente alle correzioni dell'audit e non era più valido.
+I risultati attuali sono in `backtest/results/` e nella pagina Backtest dell'app; il confronto con la demo
+si ottiene con `python -m backtest.demo_replay`.
 
-  EURUSD: 19 trade | WR=68% | R=9.32
-    • trend_following          3 trade | WR=100% | E=+1.000R
-    • breakout                16 trade | WR=62% | E=+0.395R
-
-  GBPUSD: 11 trade | WR=64% | R=3.00
-    • trend_following          1 trade | WR=100% | E=+1.000R
-    • breakout                10 trade | WR=60% | E=+0.200R
-
-  XAUUSD: 61 trade | WR=72% | R=35.46
-    • trend_following         56 trade | WR=71% | E=+0.570R
-    • breakout                 5 trade | WR=80% | E=+0.705R
-
-  XUSTEC: 112 trade | WR=66% | R=56.49
-    • trend_following        101 trade | WR=67% | E=+0.543R
-    • breakout                11 trade | WR=55% | E=+0.153R
-
-  XUS500: 37 trade | WR=46% | R=2.70
-    • trend_following         28 trade | WR=43% | E=+0.032R
-    • breakout                 9 trade | WR=56% | E=+0.200R
-
-  XUS30: 49 trade | WR=69% | R=28.45
-    • trend_following         30 trade | WR=63% | E=+0.467R
-    • breakout                19 trade | WR=79% | E=+0.761R
-
-  Statistiche per-strategia nel tracker:
-    • breakout                70 trade | WR=66% | adatt=✅ pronta
-    • pullback_trend           3 trade | WR=33% | adatt=⏳ 3/20
-    • trend_following        292 trade | WR=56% | adatt=✅ pronta
 ## 6. App
 
 Doppio clic su `AdaptiveBot.bat`, oppure `python -m app`. La finestra mostra stato, grafici con i dati del conto MT5, posizioni, storico trade, strategie e backtest.

@@ -39,6 +39,9 @@ CANDLES_LOOKBACK_HTF = 250
 MAX_OPEN_TRADES          = 4      # Totale posizioni aperte contemporaneamente
 MAX_POSITIONS_PER_SYMBOL = 2      # Max posizioni sullo stesso simbolo (strategie diverse)
 RISK_PER_TRADE_PCT       = 1.0    # % balance per singolo trade
+# Sotto questo capitale (min tra balance ed equity) il fattore Kelly delle strategie non si applica:
+# il budget è capitale × RISK_PER_TRADE_PCT × confidence. Da questa cifra in su Kelly torna attivo.
+KELLY_MIN_CAPITAL        = 1000.0
 DAILY_LOSS_LIMIT_PCT     = 3.0
 WEEKLY_LOSS_LIMIT_PCT    = 5.0
  
@@ -391,8 +394,9 @@ BT_COMMISSION_PER_LOT_SIDE = {}  # simbolo → commissione per lotto e per lato;
 # Punti aggiunti allo spread storico: le barre riportano meno di quanto si paga aprendo a inizio ora.
 # Differenza tra le mediane di tick e barre, 14 giorni sul conto demo fino al 2026-11-04.
 BT_SPREAD_ADD_POINTS = {"GBPUSD": 2, "XAUUSD": 6, "XUSTEC": 3, "XUS500": 3, "XUS30": 67}
-# Quando il bot è acceso. A bot spento SL e TP restano sul broker, ma niente nuove entrate,
-# break-even, trailing e controlli di rischio. None = sempre acceso.
+# Quando il bot è acceso, solo per il backtest: il bot reale non ha limiti di orario.
+# A bot spento SL e TP restano sul broker, ma niente nuove entrate, break-even, trailing
+# e controlli di rischio. None = sempre acceso.
 BT_OPERATING_HOURS = {"timezone": "Europe/Rome", "start_hour": 8, "end_hour": 20, "weekdays": (0, 1, 2, 3, 4)}
 BT_RESULTS_DIR        = "backtest/results"
 BT_LOG_FILE           = "logs/backtest.log"
@@ -465,6 +469,7 @@ def build_strategy_config(strat: dict) -> dict:
             "atr_tp_multiplier":      strat.get("tp_atr_multiplier", 3.0),
             "sl_use_swing":           strat.get("sl_use_swing", True),
             "kelly_fraction":         strat.get("kelly_fraction", 0.25),
+            "kelly_min_capital":      KELLY_MIN_CAPITAL,
             "trailing_stop": {
                 "enabled":               True,
                 "activation_r_multiple": strat.get("breakeven_r", 1.0),

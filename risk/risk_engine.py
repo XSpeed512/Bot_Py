@@ -89,6 +89,8 @@ class RiskEngine:
         self.atr_tp_mult     = r["atr_tp_multiplier"]
         self.sl_use_swing    = r.get("sl_use_swing", True)
         self.kelly_fraction  = r["kelly_fraction"]
+        # Senza la chiave Kelly vale sempre, come prima della soglia
+        self.kelly_min_capital = r.get("kelly_min_capital", 0.0)
         self.trail_active_r  = r["trailing_stop"]["activation_r_multiple"]
         self.trail_atr_mult  = r["trailing_stop"]["trail_atr_multiplier"]
         self.trail_enabled   = r["trailing_stop"]["enabled"]
@@ -318,11 +320,17 @@ class RiskEngine:
 
         capital x max_risk_pct x confidence scale x Kelly fraction.
         Confidence scale: 0.6x at min confidence, 1.0x at 100.
+        Kelly applies only from kelly_min_capital upwards, on the same capital
+        used for the budget (risk_capital: the lower of balance and equity).
         """
         min_conf = 55.0  # Approximately the minimum threshold
         conf_scale = 0.6 + 0.4 * max(0.0, (confidence - min_conf) / (100.0 - min_conf))
         conf_scale = min(1.0, conf_scale)
-        return max(0.0, capital * self.max_risk_pct * conf_scale * self.kelly_fraction)
+        return max(0.0, capital * self.max_risk_pct * conf_scale * self.kelly_factor(capital))
+
+    def kelly_factor(self, capital: float) -> float:
+        """Kelly fraction of the strategy, or 1.0 below kelly_min_capital."""
+        return self.kelly_fraction if capital >= self.kelly_min_capital else 1.0
 
     # ─── Adaptive Multipliers ─────────────────────────────────────
 
