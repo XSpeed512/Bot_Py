@@ -273,7 +273,7 @@ def run(paper_mode: bool = False) -> None:
                         logger.info("%s [%s]: max posizioni raggiunto — segnale scartato",
                                     symbol, signal.strategy_name)
                         continue
-                    if symbol_open_count >= config.MAX_POSITIONS_PER_SYMBOL:
+                    if symbol_open_count >= config.max_positions_for(symbol):
                         logger.info("%s [%s]: max posizioni per simbolo — segnale scartato",
                                     symbol, signal.strategy_name)
                         continue

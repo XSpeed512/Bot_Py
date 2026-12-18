@@ -470,7 +470,7 @@ class PortfolioSimulator:
                 if open_count >= config.MAX_OPEN_TRADES:
                     self._result.rejections["max_open_trades"] += 1
                     continue
-                if symbol_open_count >= config.MAX_POSITIONS_PER_SYMBOL:
+                if symbol_open_count >= config.max_positions_for(symbol):
                     self._result.rejections["max_positions_per_symbol"] += 1
                     continue
                 if self._open_position(signal, data, open_price, spread):

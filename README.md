@@ -250,6 +250,7 @@ The loop runs every second (open positions are managed continuously). New signal
 | `KELLY_MIN_CAPITAL` | 1000 | Below this capital the Kelly fraction is not applied |
 | `MAX_OPEN_TRADES` | 4 | Maximum simultaneous positions |
 | `MAX_POSITIONS_PER_SYMBOL` | 2 | Maximum positions on the same symbol (different strategies) |
+| `MAX_POSITIONS_BY_SYMBOL` | `{"XAUUSD": 1}` | Exceptions to the limit above: one gold position at a time |
 | `sl_atr_multiplier` | 1.2–2.0 | Per strategy: stop loss = entry ± ATR × this |
 | `tp_atr_multiplier` | 2.5–4.0 | Per strategy: take profit = entry ± ATR × this (Mean Reversion targets the central EMA) |
 | `kelly_fraction` | 0.25 / 0.20 | Per strategy: fraction of full Kelly sizing (conservative) |

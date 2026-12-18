@@ -155,9 +155,9 @@ class StrategyManager:
         existing_strategies = {p.get("strategy", "") for p in symbol_positions}
 
         # ── 3. Controlla limiti posizioni per simbolo ─────────────
-        if len(symbol_positions) >= config.MAX_POSITIONS_PER_SYMBOL:
+        if len(symbol_positions) >= config.max_positions_for(symbol):
             logger.debug("%s: max posizioni per simbolo raggiunto (%d)",
-                         symbol, config.MAX_POSITIONS_PER_SYMBOL)
+                         symbol, config.max_positions_for(symbol))
             return []
 
         if current_time is None:

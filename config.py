@@ -38,6 +38,8 @@ CANDLES_LOOKBACK_HTF = 250
 # ---------------------------------------------------------------------------
 MAX_OPEN_TRADES          = 4      # Totale posizioni aperte contemporaneamente
 MAX_POSITIONS_PER_SYMBOL = 2      # Max posizioni sullo stesso simbolo (strategie diverse)
+# Eccezioni per simbolo: l'oro si muove molto, quindi un solo trade alla volta
+MAX_POSITIONS_BY_SYMBOL  = {"XAUUSD": 1}
 RISK_PER_TRADE_PCT       = 1.0    # % balance per singolo trade
 # Sotto questo capitale (min tra balance ed equity) il fattore Kelly delle strategie non si applica:
 # il budget è capitale × RISK_PER_TRADE_PCT × confidence. Da questa cifra in su Kelly torna attivo.
@@ -521,6 +523,11 @@ def canonical_strategy_name(name: str) -> str:
     normalized = STRATEGY_ALIASES.get(normalized, normalized)
     known = {s["name"] for s in (STRAT_TREND, STRAT_PULLBACK, STRAT_MEAN_REV, STRAT_BREAKOUT)}
     return normalized if normalized in known else "unknown"
+
+
+def max_positions_for(symbol: str) -> int:
+    """Posizioni massime su quel simbolo; lo usano bot, strategie e backtest."""
+    return MAX_POSITIONS_BY_SYMBOL.get(symbol, MAX_POSITIONS_PER_SYMBOL)
 
 
 def get_all_strategies() -> list[dict]:
